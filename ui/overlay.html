@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'">
+<title>WinRoboDust</title>
+<link rel="stylesheet" href="overlay.css">
+</head>
+<body>
+  <!-- icone finte della Demo -->
+  <div id="demoLayer"></div>
+  <!-- etichette e "fantasmi" delle icone aspirate -->
+  <div id="fx"></div>
+
+  <!-- zone del riordino e polvere: sotto a tutto, non prendono clic -->
+  <div id="zones"></div>
+  <div id="dust"></div>
+
+  <!-- base di ricarica (stile stazione scura, trascinabile) -->
+  <div id="dock" class="hit" title="Clicca per aprire la base · trascina per spostarla">
+    <svg class="dock-art" viewBox="0 0 150 200" width="150" height="200" aria-hidden="true">
+      <defs>
+        <linearGradient id="dkBody" x1="0" x2="1">
+          <stop offset="0" stop-color="#0b0c0f"/><stop offset=".18" stop-color="#25282e"/><stop offset=".5" stop-color="#1a1c21"/><stop offset=".85" stop-color="#2a2d33"/><stop offset="1" stop-color="#0b0c0f"/>
+        </linearGradient>
+        <linearGradient id="dkTop" y2="1" x2="0"><stop offset="0" stop-color="#3a3e46"/><stop offset="1" stop-color="#1b1d22"/></linearGradient>
+        <linearGradient id="dkRamp" y2="1" x2="0"><stop offset="0" stop-color="#1c1e23"/><stop offset="1" stop-color="#0a0b0d"/></linearGradient>
+        <linearGradient id="dkGlass" y2="1" x2="0"><stop offset="0" stop-color="#1a2028" stop-opacity=".95"/><stop offset="1" stop-color="#07090c" stop-opacity=".95"/></linearGradient>
+        <linearGradient id="dkClean" y2="1" x2="0"><stop offset="0" stop-color="#3d6f8f"/><stop offset="1" stop-color="#1d3a4f"/></linearGradient>
+        <linearGradient id="dkDirty" y2="1" x2="0"><stop offset="0" stop-color="#3b3a33"/><stop offset="1" stop-color="#1f1e1a"/></linearGradient>
+        <linearGradient id="dkPin" x2="1"><stop offset="0" stop-color="#7b8088"/><stop offset=".5" stop-color="#e9edf2"/><stop offset="1" stop-color="#7b8088"/></linearGradient>
+        <filter id="dkSh" x="-20%" y="-10%" width="140%" height="130%"><feDropShadow dx="0" dy="5" stdDeviation="5" flood-opacity=".6"/></filter>
+      </defs>
+      <g filter="url(#dkSh)">
+        <!-- pedana -->
+        <path d="M 16 112 L 134 112 L 147 192 Q 147 198 141 198 L 9 198 Q 3 198 3 192 Z" fill="url(#dkRamp)" stroke="#33363d" stroke-width="1"/>
+        <path d="M 20 124 L 130 124 M 18 138 L 132 138 M 16 152 L 134 152 M 14 166 L 136 166 M 12 180 L 138 180" stroke="#000" stroke-opacity=".55" stroke-width="1.2"/>
+        <path d="M 20 125 L 130 125 M 18 139 L 132 139 M 16 153 L 134 153 M 14 167 L 136 167 M 12 181 L 138 181" stroke="#3a3e45" stroke-opacity=".35" stroke-width=".8"/>
+        <rect x="45" y="146" width="16" height="5" rx="2" fill="url(#dkPin)"/>
+        <rect x="89" y="146" width="16" height="5" rx="2" fill="url(#dkPin)"/>
+        <!-- torre -->
+        <path d="M 14 116 L 14 26 Q 14 4 36 4 L 114 4 Q 136 4 136 26 L 136 116 Z" fill="url(#dkBody)" stroke="#3a3e46" stroke-width="1"/>
+        <path d="M 14 24 Q 14 4 36 4 L 114 4 Q 136 4 136 24 Z" fill="url(#dkTop)"/>
+        <path d="M 15 24 L 135 24" stroke="#000" stroke-opacity=".7" stroke-width="1.2"/>
+        <path d="M 15 25.2 L 135 25.2" stroke="#4a4f58" stroke-opacity=".5" stroke-width=".6"/>
+        <rect x="66" y="10" width="18" height="3" rx="1.5" fill="#0a0b0d"/>
+        <!-- display -->
+        <rect x="21" y="30" width="108" height="44" rx="8" fill="#030405" stroke="#2c3038" stroke-width="1"/>
+        <!-- vetro fume' con i due serbatoi -->
+        <rect x="22" y="79" width="106" height="27" rx="5" fill="url(#dkGlass)" stroke="#2b3038" stroke-width="1"/>
+        <rect x="27" y="83" width="45" height="19" rx="3" fill="url(#dkClean)" opacity=".85"/>
+        <rect x="78" y="83" width="45" height="19" rx="3" fill="url(#dkDirty)" opacity=".85"/>
+        <rect x="27" y="83" width="45" height="5" rx="2" fill="#bfe6ff" opacity=".12"/>
+        <rect x="78" y="83" width="45" height="5" rx="2" fill="#fff" opacity=".06"/>
+        <path d="M 24 80 L 60 80 L 46 105 L 24 105 Z" fill="#fff" opacity=".035"/>
+        <!-- striscia LED -->
+        <rect class="dock-ledbar" x="52" y="109.5" width="46" height="2.6" rx="1.3"/>
+      </g>
+    </svg>
+    <div class="dock-screen">
+      <div class="bars" id="bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="dock-state" id="dockState">IN BASE</div>
+      <div class="dock-sub" id="dockSub">Clicca qui</div>
+    </div>
+  </div>
+
+  <!-- il robottino (vista dall'alto, il davanti e' verso destra) -->
+  <div id="robot" class="hit" title="Ciao! Cliccami">
+    <svg viewBox="-40 -40 80 80" width="76" height="76" aria-hidden="true">
+      <defs>
+        <radialGradient id="shell" cx="-0.25" cy="-0.3" r="1.1">
+          <stop offset="0" stop-color="#4a4f58"/><stop offset=".45" stop-color="#23262c"/><stop offset="1" stop-color="#0c0d10"/>
+        </radialGradient>
+        <radialGradient id="dome" cx="-0.3" cy="-0.35" r="1">
+          <stop offset="0" stop-color="#8a909b"/><stop offset=".5" stop-color="#2b2f36"/><stop offset="1" stop-color="#121418"/>
+        </radialGradient>
+        <filter id="sh" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="3" stdDeviation="2.5" flood-opacity=".55"/></filter>
+      </defs>
+      <!-- spazzola laterale -->
+      <g id="brush" transform="translate(24 -24)">
+        <g class="brush-spin">
+          <line x1="0" y1="0" x2="12" y2="0"/><line x1="0" y1="0" x2="-6" y2="10.4"/><line x1="0" y1="0" x2="-6" y2="-10.4"/>
+        </g>
+      </g>
+      <g filter="url(#sh)">
+        <circle r="34" fill="url(#shell)"/>
+        <circle r="33" fill="none" stroke="#5c626c" stroke-width="1.2" opacity=".7"/>
+        <!-- paraurti anteriore -->
+        <path d="M 22 -26 A 34 34 0 0 1 22 26" fill="none" stroke="#1a1c20" stroke-width="5" stroke-linecap="round"/>
+        <path d="M 23 -25 A 33.5 33.5 0 0 1 23 25" fill="none" stroke="#6b717b" stroke-width="1" opacity=".6"/>
+        <!-- coperchio con linea di design -->
+        <path d="M -30 -8 Q 0 -14 30 -8" fill="none" stroke="#3b4048" stroke-width="1"/>
+        <path d="M -30 8 Q 0 14 30 8" fill="none" stroke="#3b4048" stroke-width="1"/>
+        <!-- torretta LiDAR -->
+        <circle cx="-4" r="12" fill="url(#dome)" stroke="#0a0b0d" stroke-width="1.5"/>
+        <g transform="translate(-4 0)"><g class="lidar-spin"><path d="M 0 0 L 11 -3 A 11.4 11.4 0 0 1 11 3 Z" fill="#7fe3ff" opacity=".55"/></g></g>
+        <circle cx="-4" r="3" fill="#0b0c0f"/>
+        <!-- occhi LED -->
+        <g id="eyes"><rect class="eye" x="19" y="-9" width="4" height="6" rx="2"/><rect class="eye" x="19" y="3" width="4" height="6" rx="2"/></g>
+        <!-- anello di stato -->
+        <circle id="ring" r="34" fill="none" stroke="#3ee08f" stroke-width="1.6" stroke-dasharray="6 207" opacity=".9"/>
+      </g>
+    </svg>
+  </div>
+
+  <!-- fumetto -->
+  <div id="bubble" class="hidden"><div id="bubbleText"></div><div id="bubbleMeta"></div></div>
+
+  <!-- pannello della base -->
+  <section id="panel" class="hit hidden" aria-label="Base WinRoboDust">
+    <header>
+      <div class="brand"><span class="dot"></span>WinRoboDust</div>
+      <span id="aiPill" class="pill">IA…</span>
+      <button id="closePanel" class="icon-btn" title="Chiudi">✕</button>
+    </header>
+    <div class="mapbox">
+      <svg id="map" aria-label="Mappa del desktop"></svg>
+      <div class="maplegend" id="mapLegend"></div>
+    </div>
+    <div class="meters">
+      <div><small>BATTERIA</small><span class="meter"><i id="batFill"></i></span><b id="batTxt">100%</b></div>
+      <div><small>SERBATOIO</small><span class="meter bin"><i id="binFill"></i></span><b id="binTxt">0</b></div>
+    </div>
+    <div class="stats">
+      <div><small>FILE RACCOLTI</small><b id="statFiles">0</b></div>
+      <div><small>SPAZIO LIBERATO</small><b id="statSpace">0 B</b></div>
+    </div>
+    <div class="actions">
+      <button id="btnClean" class="primary">Avvia Pulizia</button>
+      <button id="btnArrange" title="Riordina le icone per tipo, senza pulire">Solo riordino</button>
+      <button id="btnPhotos" title="Apri il catalogo delle foto">📷 Foto</button>
+      <button id="btnDemo">Demo</button>
+    </div>
+    <div id="view"></div>
+    <footer>Basato su <a href="https://github.com/muhraufan/robodust" target="_blank">RoboDust</a> di Muhammad Raufan Yusup (MIT)</footer>
+  </section>
+
+  <script src="overlay.js"></script>
+</body>
+</html>

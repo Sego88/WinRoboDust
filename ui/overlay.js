@@ -1,0 +1,832 @@
+'use strict';
+// RoboDust overlay: robot + base sul desktop vero. Tutto il resto dello schermo lascia passare i clic.
+const $ = (id) => document.getElementById(id);
+const api = window.robo;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const fmtSize = (b) => { if (!b) return '0 B'; const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; } return (i ? b.toFixed(b < 10 ? 1 : 0) : b) + ' ' + u[i]; };
+const pick = (a) => a[Math.floor(Math.random() * a.length)];
+
+const R = 38;                       // raggio del robot (px)
+const SPEED = 300;                  // px/s
+const TURN = Math.PI * 2.2;         // rad/s
+const DW = 150, DH = 200;           // misure della base
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const state = { x: 0, y: 0, a: -Math.PI / 2, busy: false, ai: null, stats: { files: 0, space: 0 }, dockCount: 0, panelView: 'home',
+  dockPos: null, zones: [], showZones: true, trail: [], battery: 100, icons: {}, dust: [] };
+const robotEl = $('robot'), dockEl = $('dock'), bubble = $('bubble'), panel = $('panel'), view = $('view');
+
+// ---------- clic: la finestra riceve il mouse solo sopra robot / base / pannello ----------
+let interactive = false;
+let dragging = false;
+window.addEventListener('mousemove', (e) => {
+  if (dragging) return;   // mentre trascini la base la finestra resta "cliccabile"
+  const on = !!(document.elementFromPoint(e.clientX, e.clientY) || document.body).closest('.hit');
+  if (on !== interactive) { interactive = on; api.setInteractive(on); }
+});
+document.addEventListener('mouseleave', () => { if (interactive) { interactive = false; api.setInteractive(false); } });
+
+// ---------- posizioni ----------
+function dockXY() {
+  const W = innerWidth, H = innerHeight;
+  if (state.dockPos) return { x: clamp(state.dockPos.fx * W, 0, W - DW), y: clamp(state.dockPos.fy * H, 0, H - DH) };
+  return { x: W - DW - 24, y: H - DH - 6 };
+}
+function layout() {
+  const p = dockXY();
+  dockEl.style.left = p.x + 'px'; dockEl.style.top = p.y + 'px';
+  placePanel();
+}
+// il pannello si apre accanto alla base, sopra o sotto a seconda di dove sta
+function placePanel() {
+  if (panel.classList.contains('hidden')) return;
+  const r = dockEl.getBoundingClientRect(), W = innerWidth, H = innerHeight, pw = 350;
+  panel.style.right = 'auto';
+  panel.style.left = clamp(r.right - pw, 8, W - pw - 8) + 'px';
+  if (r.top + r.height / 2 > H / 2) {
+    panel.style.top = 'auto'; panel.style.bottom = (H - r.top + 10) + 'px'; panel.style.maxHeight = Math.max(200, r.top - 20) + 'px';
+  } else {
+    panel.style.bottom = 'auto'; panel.style.top = (r.bottom + 10) + 'px'; panel.style.maxHeight = Math.max(200, H - r.bottom - 20) + 'px';
+  }
+}
+// il robot si parcheggia sulla pedana, con il muso verso la torre
+function parkPoint() { const r = dockEl.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.bottom - R - 2 }; }
+function drawRobot() {
+  robotEl.style.transform = `translate(${state.x - R}px, ${state.y - R}px) rotate(${state.a}rad)`;
+  placeBubble();
+  if (state.busy) {
+    const t = state.trail, l = t[t.length - 1];
+    const d = l ? Math.hypot(l.x - state.x, l.y - state.y) : 99;
+    if (d >= 15) { t.push({ x: Math.round(state.x), y: Math.round(state.y) }); if (t.length > 4000) t.splice(0, 1000); state.battery = Math.max(12, state.battery - d * 0.0025); }
+  }
+  if (mapOn()) drawMapRobot();
+}
+
+// ---------- movimento ----------
+function anim(dur, step) {
+  return new Promise((res) => {
+    const t0 = performance.now();
+    const f = (t) => { const k = Math.min(1, (t - t0) / dur); step(k); if (k < 1) requestAnimationFrame(f); else res(); };
+    requestAnimationFrame(f);
+  });
+}
+const ease = (k) => (k < .5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2);
+async function turnTo(target) {
+  let d = target - state.a;
+  d = Math.atan2(Math.sin(d), Math.cos(d));
+  if (Math.abs(d) < .02) return;
+  const a0 = state.a;
+  await anim(Math.abs(d) / TURN * 1000, (k) => { state.a = a0 + d * ease(k); drawRobot(); });
+}
+async function driveTo(x, y) {
+  const dx = x - state.x, dy = y - state.y, dist = Math.hypot(dx, dy);
+  if (dist < 2) return;
+  await turnTo(Math.atan2(dy, dx));
+  const x0 = state.x, y0 = state.y;
+  // piccolo "serpeggio" come un vero aspirapolvere
+  await anim(dist / SPEED * 1000 + 150, (k) => {
+    const e = ease(k);
+    state.x = x0 + dx * e; state.y = y0 + dy * e; drawRobot();
+  });
+}
+async function goHome() {
+  const p = parkPoint();
+  // si avvicina da davanti alla pedana e ci sale dritto
+  const ay = Math.min(innerHeight - R, p.y + 70);
+  if (ay - p.y > 20) { await driveTo(p.x, ay); await turnTo(-Math.PI / 2); }
+  await driveTo(p.x, p.y);
+  await turnTo(-Math.PI / 2);
+}
+function setMood(m) { if (m === 'sleep' && typeof play !== 'undefined' && play) return; robotEl.classList.remove('sleep', 'happy', 'sad', 'working'); if (m) robotEl.classList.add(...m.split(' ')); }
+function wiggle() { robotEl.classList.remove('wiggle'); void robotEl.offsetWidth; robotEl.classList.add('wiggle'); }
+
+// ---------- fumetto ----------
+let bubbleTimer;
+function say(text, meta = '', ms) {
+  clearTimeout(bubbleTimer);
+  $('bubbleText').textContent = text;
+  $('bubbleMeta').textContent = meta;
+  bubble.classList.remove('hidden');
+  bubble.style.animation = 'none'; void bubble.offsetWidth; bubble.style.animation = '';
+  placeBubble();
+  const dur = ms ?? Math.min(9000, 2200 + text.length * 55);
+  if (dur > 0) bubbleTimer = setTimeout(() => bubble.classList.add('hidden'), dur);
+  return dur;
+}
+function placeBubble() {
+  if (bubble.classList.contains('hidden')) return;
+  const bw = bubble.offsetWidth, bh = bubble.offsetHeight;
+  let left = state.x - bw / 2, top = state.y - R - bh - 12, below = false;
+  if (top < 6) { top = state.y + R + 12; below = true; }
+  left = Math.max(8, Math.min(innerWidth - bw - 8, left));
+  bubble.style.left = left + 'px'; bubble.style.top = top + 'px';
+  bubble.classList.toggle('below', below);
+  bubble.style.setProperty('--tail', Math.max(16, Math.min(bw - 16, state.x - left)) + 'px');
+}
+
+// ---------- display della base ----------
+function dockDisplay(stateTxt, sub, mode) {
+  $('dockState').textContent = stateTxt;
+  $('dockSub').textContent = sub;
+  dockEl.classList.toggle('active', mode === 'active');
+  dockEl.classList.toggle('returning', mode === 'returning');
+}
+function dockIdle() { dockDisplay(state.dockCount ? 'IN BASE' : 'IN BASE · PRONTO', state.dockCount ? `${state.dockCount} file · Clicca` : 'Clicca qui', null); }
+
+// ---------- battute di scorta (se l'IA locale e' spenta o lenta) ----------
+function localJoke(it) {
+  const n = it.name.toLowerCase(), g = it.group || it.guess || it.category;
+  if (/\(\d+\)/.test(n)) return pick(['Una copia della copia. Il multiverso dei documenti.', 'Il gemello cattivo del file originale. Lo prendo io.']);
+  if (/definitiv|finale|final/.test(n)) return pick(['«Definitivo». Certo. Come le altre sei versioni.', 'Definitivo... fino alla prossima modifica.']);
+  if (/screenshot|schermata|cattura/.test(n)) return pick(['Uno screenshot salvato "per dopo". Il dopo è arrivato.', 'Prova fotografica di qualcosa che nessuno ricorda.']);
+  if (/nuova cartella|new folder/.test(n)) return 'Nuova cartella. Nome creativo, complimenti.';
+  if (it.category === 'Installer') return 'Un installer già installato. Lo rottamo con rispetto.';
+  if (it.category === 'Archivi') return 'Un pacco compresso. Lo comprimo anche io, nel serbatoio.';
+  if (it.category === 'Collegamenti') {
+    return ({
+      'Browser': pick(['Un altro browser? Collezioni schede come figurine.', 'Il browser va in garage, insieme agli altri browser.']),
+      'Giochi': 'Il gioco lo metto al sicuro. Il salvataggio no, quello è affar tuo.',
+      'Sviluppo': pick(['Roba da sviluppatori: maneggio con i guanti.', 'Docker, deploy, agent... qui si lavora sul serio.']),
+      'Musica e video': 'Musica in arrivo nel serbatoio. Lo sento ballare.',
+      'Grafica e 3D': 'Strumento da creativi: lo parcheggio con eleganza.',
+      'Ufficio e finanza': 'Conti e bilanci: li tratto meglio del commercialista.',
+      'Comunicazione': 'Lo metto via: per un po\' niente notifiche.',
+      'Utilita': 'Utilità. Utile per me, che la sposto.',
+    })[g] || 'Un collegamento solitario. Gli trovo una famiglia.';
+  }
+  if (it.isDir) return 'Una cartella intera. Il pranzo della domenica!';
+  return pick(['Gnam. Questo lo archivio io.', 'Preso! Il desktop respira.', 'Un file in meno, un sorriso in più.', 'Questo stava qui da troppo tempo.']);
+}
+const IDLE = [
+  'Zzz... sogno desktop vuoti.', 'Sono carico al 100%. Tu?', 'Se ti serve, sono qui in base.',
+  'Fun fact: il Cestino non è un archivio.', 'Ho contato le tue icone. Non dico il numero.', 'Pulire è il mio cardio.',
+];
+const CLICK = ['Ehi! Mi fai il solletico!', 'Bip bop! Vuoi che pulisca? Clicca la base.', 'Attento, ho le spazzole sensibili.', 'Ciao! Sono un robot, non un pulsante. Ok, anche un pulsante.', 'Ancora un clic e chiedo gli straordinari.'];
+
+// ---------- IA locale ----------
+async function aiInit() {
+  const pill = $('aiPill');
+  try {
+    const s = await api.aiDetect();
+    state.ai = s.available ? s : null;
+    pill.textContent = s.available ? `${s.model} · locale` : 'IA spenta · battute di scorta';
+    pill.classList.toggle('on', !!s.available);
+    pill.title = s.available ? 'Il modello gira sul tuo PC (Ollama): legge solo i nomi dei file' : (s.error || '');
+  } catch { pill.textContent = 'IA spenta'; }
+}
+async function aiComments(items) {
+  if (!state.ai) return null;
+  try { return await api.aiComments(items.map((i) => ({ name: i.name, target: i.target || '' }))); } catch { return null; }
+}
+
+// ---------- pannello ----------
+function openPanel(viewName) {
+  state.panelView = viewName || 'home';
+  panel.classList.remove('hidden');
+  placePanel(); renderMap(); updateMeters();
+  if (state.panelView === 'home') renderHome();
+}
+function closePanel() { panel.classList.add('hidden'); interactive = false; api.setInteractive(false); }
+$('closePanel').onclick = closePanel;
+function updateStats() { $('statFiles').textContent = state.statsLabel || String(state.stats.files); $('statSpace').textContent = fmtSize(state.stats.space); }
+
+async function renderHome() {
+  view.replaceChildren();
+  $('btnClean').disabled = $('btnDemo').disabled = $('btnArrange').disabled = state.busy;
+  let d;
+  try { d = await api.dockList(); } catch { d = { items: [] }; }
+  state.dockCount = d.items.length; if (!state.busy) dockIdle();
+  updateMeters();
+  view.append(el('div', 'ok-note', '✔ Nessun file eliminato: tutto è nella cartella «Riordinati» e si può rimettere a posto.'));
+  renderDustSection();
+  renderLayoutSection();
+  if (!d.items.length) { view.append(el('div', 'note', 'La base è vuota. Premi «Avvia Pulizia» e guardami lavorare.')); return; }
+  const groups = new Map();
+  for (const it of d.items) { if (!groups.has(it.folder)) groups.set(it.folder, []); groups.get(it.folder).push(it); }
+  for (const [g, list] of groups) {
+    const t = el('div', 'group-title'); t.append(el('span', null, g), el('span', null, String(list.length))); view.append(t);
+    for (const it of list.slice(0, 60)) {
+      const row = el('div', 'row');
+      row.append(el('span', 'em', /\.(lnk|url)$/i.test(it.name) ? '🔗' : '📄'), el('span', 'nm', it.name.replace(/\.(lnk|url)$/i, '')));
+      row.title = `Da: ${it.from}\nOra in: ${it.to}`;
+      if (it.size) row.append(el('span', 'sz', fmtSize(it.size)));
+      const open = el('button', 'small', /\.(lnk|url)$/i.test(it.name) ? '▶' : '📂');
+      open.title = /\.(lnk|url)$/i.test(it.name) ? 'Avvia il programma' : 'Mostra in Esplora File';
+      open.onclick = () => (/\.(lnk|url)$/i.test(it.name) ? api.dockOpen(it.to) : api.dockReveal(it.to));
+      const back = el('button', 'small', 'Ripristina');
+      back.onclick = async () => {
+        back.disabled = true;
+        const r = await api.dockRestore(it.runId, it.to);
+        if (r.ok) { say(pick(['Rimesso sul desktop, come nuovo!', 'Ok ok, lo riporto dov\'era.', 'Ripristinato. Non dirò niente.']), '', 2500); wiggle(); renderHome(); }
+        else { say('Non riesco: ' + (r.reason || 'errore'), '', 3000); back.disabled = false; }
+      };
+      row.append(open, back);
+      view.append(row);
+    }
+  }
+  const acts = el('div', 'bottom-actions');
+  const openBtn = el('button', null, 'Apri in Esplora File'); openBtn.onclick = () => api.dockOpen();
+  const allBtn = el('button', null, 'Ripristina tutto');
+  allBtn.onclick = async () => {
+    allBtn.disabled = true; let ok = 0;
+    for (const it of d.items) { const r = await api.dockRestore(it.runId, it.to); if (r.ok) ok++; }
+    say(`Ho rimesso ${ok} elementi sul desktop. Il caos è tornato, evviva!`, '', 3500); renderHome();
+  };
+  acts.append(openBtn, allBtn);
+  view.append(acts);
+}
+
+function folderFor(it) { return it.category === 'Collegamenti' ? 'Programmi - ' + (it.group || it.guess || 'Altro') : (it.category || 'Altro'); }
+const GROUPS = ['Browser', 'Sviluppo', 'Giochi', 'Musica e video', 'Grafica e 3D', 'Ufficio e finanza', 'Comunicazione', 'Utilita', 'Lavoro', 'Altro'];
+
+// elenco da confermare prima di toccare file veri
+function renderConfirm(items, onGo) {
+  view.replaceChildren();
+  const ok = items.filter((i) => !i.blocked);
+  view.append(el('div', 'note', ''));
+  view.lastChild.append('Trovati ', el('b', null, String(ok.length)), ' elementi da aspirare. Finiranno sulla Scrivania in ', el('b', null, 'Riordinati'), ', divisi per tipo (i collegamenti per tipo di software). Togli la spunta a quello che vuoi lasciare.');
+  const order = [...items].sort((a, b) => (!!a.blocked - !!b.blocked) || folderFor(a).localeCompare(folderFor(b)));
+  for (const it of order) {
+    const row = el('div', 'row' + (it.blocked ? ' off' : ''));
+    const cb = el('input'); cb.type = 'checkbox'; cb.checked = !it.blocked && !it.isDir; cb.disabled = !!it.blocked;
+    it.chk = cb;
+    const img = it.icon ? Object.assign(el('img'), { src: it.icon, alt: '' }) : el('span', 'em', it.isDir ? '📁' : '📄');
+    row.append(cb, img, el('span', 'nm', it.label));
+    row.title = it.name + (it.target ? `\n→ ${it.target}` : '');
+    if (it.blocked) row.append(el('span', 'why', it.blocked));
+    else if (it.category === 'Collegamenti') {
+      const sel = el('select'); for (const g of GROUPS) sel.append(Object.assign(el('option', null, g), { value: g }));
+      sel.value = it.group || it.guess || 'Altro'; sel.onchange = () => { it.group = sel.value; it.userGroup = true; };
+      it.sel = sel; row.append(sel);
+    } else row.append(el('span', 'sz', it.isDir ? 'cartella' : fmtSize(it.size)));
+    view.append(row);
+  }
+  const acts = el('div', 'bottom-actions');
+  const go = el('button', 'primary', 'Aspira!');
+  const no = el('button', null, 'Annulla');
+  no.onclick = () => { say('Va bene, torno a sonnecchiare.', '', 2500); setMood('sleep'); openPanel('home'); };
+  go.onclick = () => { const sel = items.filter((i) => i.chk && i.chk.checked && !i.blocked); if (!sel.length) return say('Non hai scelto niente!', '', 2000); onGo(sel); };
+  acts.append(no, go);
+  view.append(acts);
+}
+
+// ---------- pulizia ----------
+function routeFrom(start, items) {
+  const left = [...items], out = []; let p = start;
+  while (left.length) {
+    let bi = 0, bd = Infinity;
+    left.forEach((it, i) => { const c = center(it.rect); const d = Math.hypot(c.x - p.x, c.y - p.y); if (d < bd) { bd = d; bi = i; } });
+    const [it] = left.splice(bi, 1); out.push(it); p = center(it.rect);
+  }
+  return out;
+}
+const center = (r) => ({ x: r.x + r.w / 2, y: r.y + r.h / 2 });
+
+function sizeTag(it) {
+  const c = center(it.rect);
+  const t = el('div', 'size-tag', it.isDir ? 'cartella' : fmtSize(it.size));
+  t.style.left = c.x + 'px'; t.style.top = (it.rect.y - 4) + 'px';
+  $('fx').append(t); return t;
+}
+async function suck(it) {
+  const src = it.icon;
+  if (!src) return;
+  const g = Object.assign(el('img', 'ghost'), { src, alt: '' });
+  const c = center(it.rect);
+  g.style.left = (c.x - 24) + 'px'; g.style.top = (c.y - 24) + 'px';
+  $('fx').append(g);
+  await sleep(20);
+  g.style.transform = `translate(${state.x - c.x}px, ${state.y - c.y}px) scale(.1) rotate(220deg)`; g.style.opacity = '0';
+  await sleep(600); g.remove();
+}
+
+async function startClean() {
+  if (state.busy) return;
+  state.busy = true; closePanel();
+  setMood('working'); wiggle();
+  say('Scansiono la scrivania... 🔍', '', 0);
+  dockDisplay('SCANSIONE', 'Leggo le icone', 'active');
+  let scan;
+  try { scan = await api.deskScan(); } catch (e) { scan = { items: [], error: e.message }; }
+  if (!scan.visible) { finishIdle('Le icone del desktop sono nascoste (tasto destro sul desktop → Visualizza → Mostra icone).'); return; }
+  const items = scan.items;
+  if (!items.some((i) => !i.blocked)) {
+    // niente da aspirare: passo subito al riordino delle icone
+    state.busy = false;
+    say('Niente da aspirare. Passo al riordino delle icone!', '', 3000); await sleep(1500);
+    return arrange();
+  }
+  // battute + tipo di software dall'IA locale, intanto che decidi
+  const aiP = aiComments(items.filter((i) => !i.blocked));
+  aiP.then((r) => {
+    if (!r) return;
+    for (const it of items) { const c = r.items[it.name]; if (!c) continue; it.joke = c.text; if (!it.userGroup && it.category === 'Collegamenti') { it.group = c.group; if (it.sel) it.sel.value = c.group; } }
+    state.aiMeta = r;
+  });
+  setMood(null);
+  say(`Ho trovato ${items.filter((i) => !i.blocked).length} cose da aspirare. Controlla l'elenco e dimmi tu!`, '', 6000);
+  dockDisplay('IN ATTESA', 'Conferma la lista', null);
+  openPanel('confirm');
+  renderConfirm(items, (sel) => { closePanel(); runClean(sel, aiP, false, true); });
+  // se chiudi il pannello senza scegliere, il robot torna libero
+  state.busy = false; state.pendingConfirm = true;
+}
+
+async function runClean(sel, aiP, demo, thenArrange) {
+  state.busy = true; state.pendingConfirm = false;
+  state.trail = [{ x: state.x, y: state.y }];
+  setMood('working');
+  const total = sel.length; let done = 0, freed = 0;
+  state.statsLabel = `0/${total}`; updateStats();
+  let runId = null;
+  if (!demo) runId = await api.runBegin();
+  // aspetta un attimo le battute dell'IA (non troppo)
+  await Promise.race([aiP, sleep(demo ? 12000 : 6000)]);
+  const meta = () => (state.aiMeta && state.aiMeta.model ? `${state.aiMeta.model}${state.aiMeta.tps ? ' · ' + state.aiMeta.tps + ' tok/s' : ''} · locale` : 'battuta di scorta');
+  const route = routeFrom({ x: state.x, y: state.y }, sel);
+  for (const it of route) {
+    dockDisplay(`ATTIVO · ${done + 1}/${total}`, 'Pulizia in corso', 'active');
+    if (!demo) {
+      // le icone possono essersi spostate (disposizione automatica): rileggo le posizioni
+      try { const icons = await api.deskIcons(); const r = icons[it.label.toLowerCase()] || icons[it.name.toLowerCase()]; if (r) it.rect = r; } catch {}
+    }
+    const c = center(it.rect);
+    await driveTo(c.x, c.y);
+    const tag = sizeTag(it);
+    const joke = it.joke || localJoke(it);
+    const dur = say(joke, it.joke ? meta() : 'battuta di scorta', 0);
+    await sleep(Math.min(3200, 1300 + joke.length * 30));
+    let ok = true, reason = '';
+    if (demo) { it.node.classList.add('gone'); }
+    else {
+      const r = await api.runMove(runId, { path: it.path, folder: folderFor(it) });
+      ok = !!r.ok; reason = r.reason || '';
+    }
+    if (ok) { suck(it); done++; freed += it.size || 0; wiggle(); }
+    else { setMood('sad'); say(`Questo non lo tocco: ${reason}.`, '', 0); await sleep(1800); setMood('working'); }
+    state.stats.files += ok ? 1 : 0; state.stats.space += ok ? (it.size || 0) : 0;
+    state.statsLabel = `${done}/${total}`; updateStats();
+    tag.remove();
+    await sleep(250);
+  }
+  bubble.classList.add('hidden');
+  dockDisplay('RIENTRO BASE', `${done} file a bordo`, 'returning');
+  await goHome();
+  setMood('happy');
+  say(`Agganciato! Scarico ${done} file... 🔌`, '', 0);
+  dockDisplay('SCARICO', `${done} file`, 'active');
+  await sleep(1800);
+  if (runId) await api.runEnd(runId);
+  let fin = demo ? `Demo finita: ${done} file finti aspirati, ${fmtSize(freed)} di desktop liberato. Quelli veri non li ho toccati.` : null;
+  if (!demo) {
+    let q = null;
+    if (state.ai) { try { q = await Promise.race([api.aiQuip({ file_raccolti: done, spazio: fmtSize(freed) }), sleep(8000)]); } catch {} }
+    fin = (q || `Fatto! ${done} elementi in «Riordinati». Desktop splendente ✨`) + ' (Si annulla dalla base.)';
+  }
+  state.busy = false; state.statsLabel = null;
+  if (!demo) { const d = await api.dockList(); state.dockCount = d.items.length; }
+  if (thenArrange) { say(fin + ' Ora riordino le icone rimaste.', '', 5000); await sleep(3500); return arrange(true); }
+  say(fin, '', 9000);
+  dockIdle();
+  setTimeout(() => { if (!state.busy) setMood('sleep'); }, 9000);
+}
+
+function finishIdle(msg) {
+  say(msg, '', 7000); state.busy = false; setMood('sleep'); dockIdle();
+}
+
+// ---------- demo con icone finte (non tocca niente) ----------
+const EMO = { Immagini: '🖼️', Screenshot: '📸', Documenti: '📄', 'Fogli di calcolo': '📊', Installer: '💿', Archivi: '🗜️', Cartelle: '📁', Collegamenti: '🔗', Video: '🎞️', Audio: '🎵', Presentazioni: '📽️' };
+async function startDemo() {
+  if (state.busy) return;
+  state.busy = true; closePanel();
+  const items = await api.demoItems();
+  const layer = $('demoLayer'); layer.replaceChildren();
+  const cols = 4, x0 = Math.round(innerWidth * 0.32), y0 = Math.round(innerHeight * 0.18);
+  items.forEach((it, i) => {
+    const n = el('div', 'demo-icon'); n.append(el('div', 'ico', EMO[it.category] || '📄'), el('span', null, it.label));
+    const x = x0 + (i % cols) * 120 + ((i * 53) % 40), y = y0 + Math.floor(i / cols) * 120 + ((i * 29) % 30);
+    n.style.left = x + 'px'; n.style.top = y + 'px';
+    layer.append(n); it.node = n; it.rect = { x: x + 18, y, w: 48, h: 44 };
+  });
+  say('Demo! Questi file sono finti: guarda come lavoro 😎', '', 3500);
+  await sleep(1500);
+  const aiP = aiComments(items).then((r) => { if (r) { for (const it of items) { const c = r.items[it.name]; if (c) { it.joke = c.text; if (it.category === 'Collegamenti') it.group = c.group; } } state.aiMeta = r; } return r; });
+  await runClean(items, aiP, true);
+  await sleep(1500); layer.replaceChildren();
+}
+
+// ---------- interazioni ----------
+// ---------- easter egg: troppi clic sul robottino ----------
+var clicks = 0, streak = 0, lastClick = 0, play = false, strikeUntil = 0;
+let pokes = 0; try { pokes = +localStorage.getItem('robodust.pokes') || 0; } catch {}
+const MILESTONES = { 50: '🏆 50 colpetti! Ormai siamo amici.', 100: '🏆 100 colpetti. Sei ufficialmente il mio fan n°1.', 250: '🏆 250 colpetti?! Dovrei farti pagare l\'abbonamento.', 500: '🏆 500. Ti ho dedicato un angolino della memoria. Uno piccolo.', 1000: '🏆 1000 colpetti. Leggenda. Ti nomino Aspiratore Onorario. 🎖' };
+function burst(chars, n = 14, spread = 90) {
+  for (let k = 0; k < n; k++) {
+    const p = el('span', 'fxp', pick(chars));
+    const a = Math.random() * Math.PI * 2, d = spread * (.5 + Math.random() * .7);
+    p.style.left = state.x + 'px'; p.style.top = state.y + 'px';
+    p.style.setProperty('--dx', Math.cos(a) * d + 'px'); p.style.setProperty('--dy', Math.sin(a) * d - 30 + 'px');
+    p.style.setProperty('--r', (Math.random() * 360 - 180) + 'deg');
+    p.style.animationDelay = (Math.random() * .15) + 's';
+    $('fx').append(p); setTimeout(() => p.remove(), 1700);
+  }
+}
+const robotClass = (c, on) => robotEl.classList.toggle(c, on);
+async function spinAround(turns, ms) { const a0 = state.a; await anim(ms, (k) => { state.a = a0 + turns * Math.PI * 2 * ease(k); drawRobot(); }); }
+async function show(fn) { play = true; try { await fn(); } finally { play = false; ['dizzy', 'angry', 'disco'].forEach((c) => robotClass(c, false)); if (!state.busy) setTimeout(() => !state.busy && !play && setMood('sleep'), 2500); } }
+
+const eggDizzy = () => show(async () => {
+  setMood(null); robotClass('dizzy', true); say('Whoaaa… mi gira tutto 😵‍💫', '', 2600);
+  burst(['⭐', '✦', '✧'], 8, 60);
+  await spinAround(3, 1400); await turnTo(-Math.PI / 2); await sleep(900);
+});
+const eggAngry = () => show(async () => {
+  setMood(null); robotClass('angry', true);
+  say(pick(['Ok, adesso basta. 😤', 'Guarda che ho un sacchetto pieno e so usarlo. 😠', 'Un altro clic e ti svuoto il Cestino addosso!']), '', 2600);
+  burst(['💢'], 3, 40); await sleep(2200);
+});
+const eggEscape = () => show(async () => {
+  setMood('working'); say('Me ne vado! Addio! 🏃‍♂️💨', '', 2000);
+  const home = parkPoint();
+  const tx = clamp(home.x - 260 - Math.random() * 300, 60, innerWidth - 60), ty = clamp(home.y - 120 - Math.random() * 280, 60, innerHeight - 60);
+  await driveTo(tx, ty); await driveTo(clamp(tx - 120, 60, innerWidth - 60), clamp(ty + 90, 60, innerHeight - 60));
+  setMood(null); say('…ehm. Non ho un altro posto dove andare.', '', 2600); await sleep(2200);
+  say('Vabbè, torno a casa. 🙄', '', 2000); await goHome();
+});
+const eggDance = () => show(async () => {
+  setMood('happy'); robotClass('disco', true); say('Hai vinto tu. Balletto della vittoria! 🕺🎶', '', 4200);
+  burst(['🎉', '🎊', '✨', '💚', '🎵'], 22, 140);
+  for (let k = 0; k < 3; k++) { await turnTo(-Math.PI / 2 - .6); await turnTo(-Math.PI / 2 + .6); }
+  await spinAround(2, 1100); burst(['🎉', '✨', '🎵'], 14, 120); await turnTo(-Math.PI / 2); await sleep(600);
+});
+const eggStrike = () => {
+  strikeUntil = Date.now() + 12000; setMood('sleep');
+  say('📢 Modalità sciopero attivata. Ripasso tra un po\'. 💤', '', 3500);
+};
+const eggSneeze = () => show(async () => {
+  setMood(null); say('Ah… ah… ETCIÙ! 🤧', 'Scusa, troppa polvere.', 2600);
+  burst(['·', '∘', '°', '⁂'], 18, 70); wiggle(); await sleep(1200);
+});
+
+robotEl.addEventListener('click', async () => {
+  if (state.busy) return say(pick(['Sto lavorando, non distrarmi!', 'Shh, concentrazione massima.']), '', 1800);
+  if (play) return;
+  const now = Date.now();
+  if (now < strikeUntil) { burst(['💤'], 2, 30); return say(pick(['Zzz…', 'Sono in sciopero. Zzz…', '…non ci sono per nessuno.']), '', 1500); }
+  streak = now - lastClick < 1600 ? streak + 1 : 1; lastClick = now;
+  clicks++; pokes++; try { localStorage.setItem('robodust.pokes', pokes); } catch {}
+  if (MILESTONES[pokes]) { setMood('happy'); burst(['🏆', '⭐', '✨'], 12, 100); say(MILESTONES[pokes], '', 5000); return setTimeout(() => !state.busy && !play && setMood('sleep'), 5000); }
+  if (streak === 5) return eggDizzy();
+  if (streak === 8) return eggAngry();
+  if (streak === 11) return eggEscape();
+  if (streak === 15) return eggDance();
+  if (streak >= 20) { streak = 0; return eggStrike(); }
+  if (streak === 1 && Math.random() < .04) return eggSneeze();
+  wiggle(); setMood(null);
+  const wasAsleep = robotEl.classList.contains('sleep');
+  say(streak > 1 ? pick(['Ehi ehi ehi!', 'Piano!', 'Clic clic clic…', 'Ma che fai? 😅', 'Ok ok, ci sono!'])
+    : wasAsleep && Math.random() < .3 ? 'Zzz… eh? Chi è? Ah, sei tu. 😴'
+    : clicks % 4 === 0 ? 'Vuoi una pulizia? Clicca la base qui sotto 👇' : pick(CLICK), '', 2200);
+  setTimeout(() => { if (!state.busy && !play) setMood('sleep'); }, 3000);
+});
+dockEl.addEventListener('click', () => {
+  if (suppressClick) { suppressClick = false; return; }
+  if (play) return say('Un attimo, sto finendo lo spettacolo! 🎭', '', 1800);
+  if (!panel.classList.contains('hidden')) return closePanel();
+  openPanel(state.pendingConfirm ? 'confirm' : 'home');
+});
+$('btnClean').onclick = () => { state.pendingConfirm = false; startClean(); };
+$('btnDemo').onclick = () => { state.pendingConfirm = false; startDemo(); };
+$('btnPhotos').onclick = () => { api.photosOpen(); say('Apro il catalogo delle foto 📷'); };
+$('btnArrange').onclick = () => { state.pendingConfirm = false; arrange(); };
+api.onCmd((c) => {
+  if (c === 'clean') startClean();
+  else if (c === 'demo') startDemo();
+  else if (c === 'panel') openPanel(state.pendingConfirm ? 'confirm' : 'home');
+  else if (c === 'joke') { wiggle(); say(pick([...IDLE, ...CLICK]), '', 3000); }
+  else if (c === 'resize') { layout(); if (!state.busy) { const p = parkPoint(); state.x = p.x; state.y = p.y; drawRobot(); } refreshZones(); }
+  else if (c === 'arrange') { state.pendingConfirm = false; arrange(); }
+  else if (c === 'restoreLayout') restoreLayout();
+  else if (c === 'zones') api.getSettings().then((s) => { state.showZones = s.showZones !== false; renderZones(); renderDust(); });
+});
+
+// battutine ogni tanto, se il robot non sta lavorando
+setInterval(() => { if (!state.busy && bubble.classList.contains('hidden') && panel.classList.contains('hidden') && Math.random() < .35) { setMood(null); say(pick(IDLE), '', 3500); setTimeout(() => !state.busy && setMood('sleep'), 3800); } }, 4 * 60 * 1000);
+
+// ---------- base trascinabile ----------
+let drag = null, suppressClick = false;
+dockEl.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  const r = dockEl.getBoundingClientRect();
+  drag = { sx: e.clientX, sy: e.clientY, ox: r.left, oy: r.top, id: e.pointerId, moved: false };
+});
+dockEl.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+  if (!drag.moved) {
+    if (Math.hypot(dx, dy) < 5) return;
+    drag.moved = true; dragging = true;
+    try { dockEl.setPointerCapture(drag.id); } catch {}
+    dockEl.classList.add('dragging');
+    if (!interactive) { interactive = true; api.setInteractive(true); }
+  }
+  const parked = !state.busy && Math.hypot(state.x - parkPoint().x, state.y - parkPoint().y) < 4;
+  dockEl.style.left = clamp(drag.ox + dx, 0, innerWidth - DW) + 'px';
+  dockEl.style.top = clamp(drag.oy + dy, 0, innerHeight - DH) + 'px';
+  if (parked) { const p = parkPoint(); state.x = p.x; state.y = p.y; state.a = -Math.PI / 2; drawRobot(); }
+  placePanel();
+});
+function endDrag() {
+  if (!drag) return;
+  if (drag.moved) {
+    suppressClick = true; setTimeout(() => { suppressClick = false; }, 300);
+    const r = dockEl.getBoundingClientRect();
+    state.dockPos = { fx: r.left / innerWidth, fy: r.top / innerHeight };
+    api.setSettings({ dockPos: state.dockPos });
+    dockEl.classList.remove('dragging');
+    try { dockEl.releasePointerCapture(drag.id); } catch {}
+    if (!state.busy) { const p = parkPoint(); if (Math.hypot(state.x - p.x, state.y - p.y) > 4) goHome(); }
+    renderMap();
+  }
+  drag = null; dragging = false;
+}
+dockEl.addEventListener('pointerup', endDrag);
+dockEl.addEventListener('pointercancel', endDrag);
+
+// ---------- riordino a zone: il robot spinge le icone vere ----------
+let moveBusy = false;
+function nudge(m, x, y) {   // spostamento "in corsa": se il precedente non e' finito, salto questo fotogramma
+  if (moveBusy) return;
+  moveBusy = true;
+  api.deskMove([{ i: m.i, name: m.name, x, y }]).finally(() => { moveBusy = false; });
+}
+async function push(m) {
+  const c0 = center(m.from), c1 = center(m.to);
+  const dir = Math.atan2(c1.y - c0.y, c1.x - c0.x), back = R + 30;
+  const ux = Math.cos(dir), uy = Math.sin(dir);
+  await driveTo(c0.x - ux * back, c0.y - uy * back);
+  await turnTo(dir);
+  const dist = Math.hypot(c1.x - c0.x, c1.y - c0.y);
+  const x0 = state.x, y0 = state.y;
+  let last = 0;
+  await anim(dist / SPEED * 1300 + 200, (k) => {
+    const e = ease(k);
+    state.x = x0 + ux * dist * e; state.y = y0 + uy * dist * e; drawRobot();
+    const t = performance.now();
+    if (t - last > 70) { last = t; nudge(m, m.from.x + (m.to.x - m.from.x) * e, m.from.y + (m.to.y - m.from.y) * e); }
+  });
+  while (moveBusy) await sleep(20);
+  await api.deskMove([{ i: m.i, name: m.name, px: m.px, py: m.py }]);
+  await anim(250, (k) => { state.x = x0 + ux * (dist - 18 * k); state.y = y0 + uy * (dist - 18 * k); drawRobot(); });  // si stacca un po'
+}
+
+async function arrange(afterClean) {
+  if (state.busy) return;
+  state.busy = true; closePanel(); setMood('working');
+  if (!afterClean) state.trail = [{ x: state.x, y: state.y }];
+  dockDisplay('RIORDINO', 'Calcolo le zone', 'active');
+  const r = dockEl.getBoundingClientRect();
+  let plan;
+  try { plan = await api.arrangePlan({ x: r.left - 8, y: r.top - 8, w: r.width + 16, h: r.height + 16 }); } catch (e) { plan = { error: e.message }; }
+  if (plan.error) { state.busy = false; setMood('sad'); say(plan.error, '', 9000); dockIdle(); setTimeout(() => !state.busy && setMood('sleep'), 9000); return; }
+  const todo = plan.items.filter((m) => Math.hypot(m.from.x - m.to.x, m.from.y - m.to.y) > 20);
+  if (!todo.length) {
+    await api.arrangeDone().then((d) => { state.zones = d.zones || []; renderZones(); }).catch(() => {});
+    state.busy = false; say('Le icone sono già in ordine per tipo 👌', '', 4000); dockIdle(); setMood('happy');
+    setTimeout(() => !state.busy && setMood('sleep'), 4500); return;
+  }
+  say(`Riordino ${todo.length} icone in ${plan.zones.length} zone. Spingo io! 💪`, '', 4000);
+  // le zone si vedono subito, cosi si capisce dove va ogni icona
+  state.zones = plan.zones; renderZones();
+  const route = routeFrom({ x: state.x, y: state.y }, todo.map((m) => ({ ...m, rect: m.from })));
+  const PUSH = Math.min(12, route.length);
+  let n = 0;
+  for (const m of route.slice(0, PUSH)) {
+    n++; dockDisplay(`RIORDINO ${n}/${todo.length}`, m.zone, 'active');
+    await push(m);
+  }
+  // le altre in "turbo", a gruppetti, mentre il robot passa
+  const rest = route.slice(PUSH);
+  if (rest.length) say(`Le altre ${rest.length} le sistemo in modalità turbo ⚡`, '', 3000);
+  for (let i = 0; i < rest.length; i += 8) {
+    const batch = rest.slice(i, i + 8);
+    const c = batch.map((m) => center(m.from)).reduce((a, b) => ({ x: a.x + b.x / batch.length, y: a.y + b.y / batch.length }), { x: 0, y: 0 });
+    await driveTo(clamp(c.x, R, innerWidth - R), clamp(c.y, R, innerHeight - R));
+    await api.deskMove(batch.map((m) => ({ i: m.i, name: m.name, px: m.px, py: m.py })));
+    n += batch.length; dockDisplay(`RIORDINO ${n}/${todo.length}`, 'Turbo', 'active'); wiggle();
+  }
+  dockDisplay('CONTROLLO', 'Verifico le zone', 'active');
+  try { const d = await api.arrangeDone(); state.zones = d.zones || []; } catch {}
+  renderZones();
+  dockDisplay('RIENTRO BASE', 'Riordino finito', 'returning');
+  await goHome();
+  state.busy = false; setMood('happy'); dockIdle();
+  say(`Fatto! Icone divise in ${state.zones.length} zone. Se non ti piace: base → «Ripristina disposizione».`, '', 8000);
+  refreshDust();
+  setTimeout(() => { if (!state.busy) setMood('sleep'); }, 8000);
+}
+
+async function restoreLayout() {
+  if (state.busy) return;
+  state.busy = true; closePanel(); setMood('working');
+  dockDisplay('RIPRISTINO', 'Disposizione', 'active');
+  let r;
+  try { r = await api.layoutRestore(); } catch (e) { r = { ok: false, reason: e.message }; }
+  state.busy = false; dockIdle();
+  if (r.ok) { state.zones = []; renderZones(); setMood('happy'); say(`Rimesse ${r.count} icone com'erano prima.`, '', 4000); refreshDust(); }
+  else { setMood('sad'); say('Non posso: ' + (r.reason || 'errore'), '', 4000); }
+  setTimeout(() => { if (!state.busy) setMood('sleep'); }, 4500);
+}
+
+// ---------- zone e polvere sul desktop ----------
+const hueOf = (i) => [205, 150, 265, 35, 330, 180, 95, 0, 55, 230, 300, 120, 15, 250, 75, 190][i % 16];
+function renderZones() {
+  const L = $('zones'); L.replaceChildren();
+  if (!state.showZones) return;
+  state.zones.forEach((z, i) => {
+    if (!z.rect) return;
+    const d = el('div', 'zone');
+    d.style.setProperty('--h', hueOf(i));
+    d.style.left = z.rect.x + 'px'; d.style.top = z.rect.y + 'px';
+    d.style.width = z.rect.w + 'px'; d.style.height = z.rect.h + 'px';
+    const t = el('div', 'zone-tag hit', z.name); t.append(el('small', '', String(z.count)));
+    t.title = 'Trascina per spostare il riquadro con le sue icone';
+    t.addEventListener('pointerdown', (e) => zoneDragStart(e, i, d, t));
+    d.append(t);
+    L.append(d);
+  });
+}
+// trascinare un riquadro per il titolo: si muove il riquadro, al rilascio le icone lo seguono
+let zdrag = null;
+function zoneDragStart(e, i, box, handle) {
+  if (e.button !== 0 || state.busy) return;
+  zdrag = { i, box, handle, sx: e.clientX, sy: e.clientY, id: e.pointerId, moved: false };
+  try { handle.setPointerCapture(e.pointerId); } catch {}
+  dragging = true;
+  const move = (ev) => {
+    const dx = ev.clientX - zdrag.sx, dy = ev.clientY - zdrag.sy;
+    if (!zdrag.moved && Math.hypot(dx, dy) < 5) return;
+    zdrag.moved = true; box.classList.add('dragging');
+    box.style.transform = `translate(${dx}px, ${dy}px)`;
+  };
+  const up = async (ev) => {
+    handle.removeEventListener('pointermove', move); handle.removeEventListener('pointerup', up); handle.removeEventListener('pointercancel', up);
+    try { handle.releasePointerCapture(zdrag.id); } catch {}
+    dragging = false;
+    const z = zdrag; zdrag = null;
+    if (!z.moved) return;
+    box.classList.add('saving');
+    let r;
+    try { r = await api.zoneMove(z.i, ev.clientX - z.sx, ev.clientY - z.sy); } catch (err) { r = { error: err.message }; }
+    if (r && r.error) say(r.error, '', 4500);
+    if (r && r.zones) state.zones = r.zones;
+    renderZones(); renderMap();
+    setTimeout(refreshDust, 600);
+  };
+  handle.addEventListener('pointermove', move); handle.addEventListener('pointerup', up); handle.addEventListener('pointercancel', up);
+}
+async function refreshZones() {
+  try { state.zones = await api.zonesGet(); } catch { state.zones = []; }
+  renderZones(); renderMap();
+}
+function renderDust() {
+  const L = $('dust'); L.replaceChildren();
+  if (!state.showZones) return;
+  for (const d of state.dust) {
+    const r = state.icons[d.label.toLowerCase()] || state.icons[d.name.toLowerCase()];
+    if (!r) continue;
+    const s = el('div', 'dustspot l' + d.level);
+    s.style.left = (r.x - 6) + 'px'; s.style.top = (r.y - 4) + 'px'; s.style.width = (r.w + 12) + 'px'; s.style.height = (r.h + 8) + 'px';
+    s.title = `Non usato da ${d.days} giorni`;
+    L.append(s);
+  }
+}
+async function refreshIcons() { try { state.icons = await api.deskIcons(); } catch {} }
+async function refreshDust() {
+  try { state.dust = await api.deskDust(); } catch { state.dust = []; }
+  await refreshIcons();
+  renderDust();
+  if (!zdrag) refreshZones();
+}
+// zone e polvere solo quando si vede il desktop (non sopra le finestre)
+let tick = 0;
+setInterval(async () => {
+  if (state.busy || dragging) { document.body.classList.remove('away'); return; }
+  let fg = true;
+  try { fg = await api.deskFg(); } catch {}
+  document.body.classList.toggle('away', !fg);
+  if (fg && ++tick % 4 === 0 && state.dust.length && state.showZones) { await refreshIcons(); renderDust(); }
+  if (fg && tick % 8 === 0 && state.zones.length) refreshZones();
+}, 1500);
+
+// ---------- sezioni del pannello ----------
+function renderDustSection() {
+  const list = state.dust;
+  if (!list.length) return;
+  const t = el('div', 'group-title'); t.append(el('span', null, '🕸 Polvere · non usati da tempo'), el('span', null, String(list.length)));
+  view.append(t);
+  for (const d of list.slice(0, 8)) {
+    const row = el('div', 'row dust-row');
+    row.append(el('span', 'em', ['', '·', '∴', '⁂'][d.level]), el('span', 'nm', d.label), el('span', 'days', d.days > 3650 ? 'mai' : d.days + ' gg'));
+    view.append(row);
+  }
+  const acts = el('div', 'bottom-actions');
+  const b = el('button', null, 'Porta in base i più impolverati');
+  b.title = 'Mostra l\'elenco da confermare: niente si sposta senza il tuo ok';
+  b.onclick = async () => {
+    if (state.busy) return;
+    b.disabled = true;
+    let scan; try { scan = await api.deskScan(); } catch { scan = { items: [] }; }
+    const names = new Set(list.map((d) => d.name.toLowerCase()));
+    const items = (scan.items || []).filter((i) => names.has(i.name.toLowerCase()));
+    if (!items.some((i) => !i.blocked)) { b.disabled = false; return say('Quelli impolverati sono protetti: li lascio stare.', '', 3000); }
+    const aiP = aiComments(items.filter((i) => !i.blocked));
+    aiP.then((r) => { if (r) { for (const it of items) { const c = r.items[it.name]; if (c) it.joke = c.text; } state.aiMeta = r; } });
+    state.panelView = 'confirm';
+    renderConfirm(items, (sel) => { closePanel(); runClean(sel, aiP, false, false).then(refreshDust); });
+  };
+  acts.append(b); view.append(acts);
+}
+async function renderLayoutSection() {
+  let has = false;
+  try { has = await api.layoutHas(); } catch {}
+  if (!has || state.panelView !== 'home') return;
+  const acts = el('div', 'bottom-actions');
+  const b = el('button', null, '↶ Ripristina disposizione icone');
+  b.onclick = () => restoreLayout();
+  acts.append(b);
+  view.insertBefore(acts, view.children[1] || null);
+}
+
+// ---------- mappa (come nell'app: stanze colorate, percorso, base, robot) ----------
+const SVGNS = 'http://www.w3.org/2000/svg';
+const sv = (tag, attrs) => { const e = document.createElementNS(SVGNS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
+const mapOn = () => !panel.classList.contains('hidden');
+let mapRobot = null;
+async function renderMap() {
+  const m = $('map'); if (!mapOn()) return;
+  const W = innerWidth, H = innerHeight;
+  m.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  m.replaceChildren();
+  m.append(sv('rect', { x: 0, y: 0, width: W, height: H, fill: '#0b0e13' }));
+  // griglia leggera
+  const grid = sv('g', { stroke: '#ffffff', 'stroke-opacity': '.035', 'stroke-width': 2 });
+  for (let x = 0; x < W; x += 93) grid.append(sv('line', { x1: x, y1: 0, x2: x, y2: H }));
+  for (let y = 0; y < H; y += 100) grid.append(sv('line', { x1: 0, y1: y, x2: W, y2: y }));
+  m.append(grid);
+  const legend = $('mapLegend'); legend.replaceChildren();
+  state.zones.forEach((z, i) => {
+    if (!z.rect) return;
+    const h = hueOf(i);
+    m.append(sv('rect', { x: z.rect.x - 4, y: z.rect.y, width: z.rect.w + 8, height: z.rect.h, rx: 14,
+      fill: `hsla(${h},60%,55%,.2)`, stroke: `hsla(${h},70%,65%,.65)`, 'stroke-width': 3 }));
+    const s = el('span', null, `${z.name} ${z.count}`); s.style.setProperty('--h', h); legend.append(s);
+  });
+  if (!Object.keys(state.icons).length) await refreshIcons();
+  const dots = sv('g', { fill: '#c9d1dc', 'fill-opacity': '.55' });
+  for (const r of Object.values(state.icons)) dots.append(sv('circle', { cx: r.x + r.w / 2, cy: r.y + r.h / 2, r: 9 }));
+  m.append(dots);
+  for (const d of state.dust) {
+    const r = state.icons[d.label.toLowerCase()] || state.icons[d.name.toLowerCase()];
+    if (r) m.append(sv('circle', { cx: r.x + r.w / 2, cy: r.y + r.h / 2, r: 17, fill: 'none', stroke: '#c9b98f', 'stroke-opacity': .25 + d.level * .2, 'stroke-width': 3, 'stroke-dasharray': '5 6' }));
+  }
+  if (state.trail.length > 1) {
+    m.append(sv('polyline', { points: state.trail.map((p) => p.x + ',' + p.y).join(' '), fill: 'none', stroke: '#3ee0c8', 'stroke-opacity': .7,
+      'stroke-width': 7, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+  }
+  const dr = dockEl.getBoundingClientRect();
+  m.append(sv('rect', { x: dr.left + 14, y: dr.top + 4, width: dr.width - 28, height: 112, rx: 16, fill: '#1d2026', stroke: '#3ee08f', 'stroke-opacity': .8, 'stroke-width': 4 }));
+  m.append(sv('path', { d: `M ${dr.left + 34} ${dr.top + 60} l 12 -16 v 12 h 10 l -12 16 v -12 z`, fill: '#3ee08f', transform: `translate(${dr.width / 2 - 40} 0)` }));
+  mapRobot = sv('g', {});
+  mapRobot.append(sv('circle', { r: R + 6, fill: '#e9edf2', stroke: '#0b0e13', 'stroke-width': 5 }), sv('circle', { r: 12, fill: '#4f8cff' }), sv('path', { d: `M ${R - 8} 0 L ${R - 22} -10 L ${R - 22} 10 Z`, fill: '#0b0e13' }));
+  m.append(mapRobot);
+  drawMapRobot();
+}
+function drawMapRobot() { if (mapRobot) mapRobot.setAttribute('transform', `translate(${state.x} ${state.y}) rotate(${state.a * 180 / Math.PI})`); }
+function updateMeters() {
+  const b = Math.round(state.battery);
+  $('batFill').style.width = b + '%'; $('batTxt').textContent = b + '%';
+  $('batFill').parentElement.classList.toggle('low', b < 30);
+  const bin = Math.min(100, state.dockCount * 2);
+  $('binFill').style.width = bin + '%'; $('binTxt').textContent = String(state.dockCount);
+}
+// in base si ricarica
+setInterval(() => {
+  if (!state.busy && state.battery < 100) { state.battery = Math.min(100, state.battery + 1.5); if (mapOn()) updateMeters(); }
+}, 2000);
+
+// ---------- avvio ----------
+(async function boot() {
+  try { const s = await api.getSettings(); state.dockPos = s.dockPos || null; state.showZones = s.showZones !== false; } catch {}
+  layout();
+  const p = parkPoint(); state.x = p.x; state.y = p.y; drawRobot();
+  try { const d = await api.dockList(); state.dockCount = d.items.length; } catch {}
+  dockIdle(); updateStats();
+  setMood(null);
+  say('Ciao! Sono parcheggiato qui in base. Clicca la base per pulire il desktop 🧹', '', 6500);
+  setTimeout(() => { if (!state.busy) setMood('sleep'); }, 7000);
+  aiInit();
+  refreshZones();
+  setTimeout(refreshDust, 4000);
+})();

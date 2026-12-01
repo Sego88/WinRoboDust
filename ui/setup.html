@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'">
+<title>WinRoboDust · Configura l'IA</title>
+<link rel="stylesheet" href="setup.css">
+</head>
+<body>
+  <main>
+    <header>
+      <img src="icon.png" alt="" class="logo">
+      <div>
+        <h1>Configura l'IA locale</h1>
+        <p class="muted">WinRoboDust usa un modello di intelligenza artificiale che gira <b>sul tuo PC</b>, senza internet: dà i nomi ai file, fa le battute e organizza le foto. Controllo cosa c'è già e ti consiglio il modello adatto.</p>
+      </div>
+    </header>
+
+    <div id="loading" class="card center"><div class="spin"></div><p>Guardo com'è fatto il tuo PC…</p></div>
+
+    <div id="content" class="hidden">
+      <section class="card">
+        <h2>💻 Il tuo PC</h2>
+        <div id="hw" class="grid"></div>
+      </section>
+
+      <section class="card">
+        <h2>🦙 Ollama <span class="muted small">(il programma che fa girare i modelli)</span></h2>
+        <p id="ollama"></p>
+      </section>
+
+      <section class="card" id="haveBox">
+        <h2>📦 Modelli già installati</h2>
+        <ul id="have" class="list"></ul>
+      </section>
+
+      <section class="card" id="pickBox">
+        <h2>✨ Modello da scaricare</h2>
+        <p id="why" class="note"></p>
+        <ul id="pick" class="list"></ul>
+      </section>
+
+      <div id="progress" class="card hidden">
+        <p id="pText">…</p>
+        <div class="bar"><i id="pBar"></i></div>
+        <p id="pSub" class="muted small"></p>
+      </div>
+
+      <p id="err" class="err hidden"></p>
+
+      <footer>
+        <button id="btnSkip" title="Il robot funziona lo stesso, con regole semplici al posto dell'IA">Salta per ora</button>
+        <button id="btnCancel" class="hidden">Annulla download</button>
+        <button id="btnGo" class="primary">Scarica e installa</button>
+      </footer>
+    </div>
+
+    <div id="done" class="card center hidden">
+      <div class="big">✅</div>
+      <h2 id="doneText">Fatto!</h2>
+      <p class="muted">Puoi riaprire questa finestra quando vuoi: icona di WinRoboDust vicino all'orologio → «🧠 Configura IA…».</p>
+      <button id="btnClose" class="primary">Inizia a usare WinRoboDust</button>
+    </div>
+  </main>
+  <script src="setup.js"></script>
+</body>
+</html>

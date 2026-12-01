@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'">
+<title>WinRoboDust · Catalogo foto</title>
+<link rel="stylesheet" href="photos.css">
+</head>
+<body>
+  <header>
+    <div class="brand"><span class="logo">📷</span><div><h1>Catalogo foto</h1><div id="summary" class="muted">—</div></div></div>
+    <input id="q" type="search" placeholder="Cerca: «spiaggia», «torta», «cane», nome, cartella…" autocomplete="off">
+    <div class="actions">
+      <span id="aiInfo" class="ai-info"></span>
+      <button id="btnAI" class="ai" title="Un modello IA sul tuo PC guarda le foto e le divide per argomento">✨ Organizza con IA</button>
+      <button id="btnRoots" title="Le cartelle che guardo">📁 Cartelle</button>
+      <button id="btnScan" class="primary">↻ Aggiorna catalogo</button>
+    </div>
+    <div id="progress" class="hidden"><i></i></div>
+    <div id="aiBar" class="hidden"><i></i></div>
+  </header>
+
+  <div id="rootsPop" class="pop hidden">
+    <h3>Cartelle catalogate</h3>
+    <p class="muted">Guardo dentro queste cartelle (e le loro sottocartelle). Puoi toglierle tutte, aggiungerne altre o escludere una sottocartella. Non sposto e non copio niente: creo solo un indice.</p>
+    <ul id="rootsList"></ul>
+    <div class="row">
+      <button id="btnAddRoot">＋ Aggiungi cartella…</button>
+      <button id="btnExclude" title="Una cartella dentro quelle sopra che non vuoi nel catalogo">🚫 Escludi sottocartella…</button>
+      <button id="btnRootsDone" class="primary">Fatto</button>
+    </div>
+    <p id="rootsHint" class="hint"></p>
+  </div>
+
+  <main>
+    <aside id="side"></aside>
+    <section id="content">
+      <div id="chips"></div>
+      <div id="grid"></div>
+      <div id="empty" class="hidden"></div>
+    </section>
+    <aside id="detail" class="hidden"></aside>
+  </main>
+  <footer><span id="status" class="muted"></span><span class="muted">Solo indice — nessun file viene spostato, copiato o cancellato · I file «solo nel cloud» non vengono scaricati</span></footer>
+  <script src="photos.js"></script>
+</body>
+</html>

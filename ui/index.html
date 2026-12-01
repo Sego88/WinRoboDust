@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>RoboDust per Windows</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo">●</span> RoboDust <small>per Windows</small></div>
+  <nav id="rooms"></nav>
+  <div class="spacer"></div>
+  <div id="ai" class="ai off" title="Stato dell'IA locale">
+    <span class="dot"></span><span id="aiText">Cerco l'IA locale…</span>
+    <select id="aiModel" hidden></select>
+  </div>
+  <button id="histBtn" class="ghost">Cronologia</button>
+</header>
+
+<main>
+  <section id="stage">
+    <canvas id="room"></canvas>
+    <div id="tip" hidden></div>
+    <div id="banner" hidden></div>
+  </section>
+
+  <aside id="panel">
+    <div id="setup">
+      <h2>Cosa pulisco?</h2>
+      <p class="muted" id="roomInfo">Scegli una stanza in alto.</p>
+      <label class="tog"><input type="checkbox" id="optAI" checked><span>Raggruppa per argomento con l'IA locale</span></label>
+      <label class="tog"><input type="checkbox" id="optFolders"><span>Sposta anche le cartelle</span></label>
+      <label class="tog"><input type="checkbox" id="optLinks"><span>Sposta anche i collegamenti funzionanti</span></label>
+      <label class="row">Solo cose più vecchie di
+        <select id="optAge"><option value="0">qualsiasi età</option><option value="7">7 giorni</option><option value="30">30 giorni</option><option value="90">3 mesi</option><option value="365">1 anno</option></select>
+      </label>
+      <button id="goBtn" class="primary big" disabled>Pulisci!</button>
+      <ul class="rules">
+        <li>Non cancella niente: sposta e basta.</li>
+        <li>Prima ti mostra il piano. Senza la tua conferma, sul disco non cambia nulla.</li>
+        <li>Non tocca file modificati negli ultimi 10 minuti, documenti aperti in Office o progetti git.</li>
+        <li>Doppioni e collegamenti rotti finiscono nel <b>sacchetto</b>, che li tiene 30 giorni.</li>
+        <li>L'IA lavora sul tuo PC e legge solo i nomi dei file. Funziona anche offline.</li>
+      </ul>
+    </div>
+
+    <div id="review" hidden>
+      <h2>Ecco il piano</h2>
+      <p class="muted" id="reviewSum"></p>
+      <div id="groups"></div>
+      <details id="skipped"><summary></summary><ul></ul></details>
+      <div class="actions">
+        <button id="cancelBtn" class="ghost">Lascia stare</button>
+        <button id="applyBtn" class="primary">Conferma e riordina</button>
+      </div>
+    </div>
+
+    <div id="done" hidden>
+      <h2>Fatto!</h2>
+      <p id="quip" class="quip"></p>
+      <div class="stats" id="doneStats"></div>
+      <ul id="doneFail" class="fail"></ul>
+      <div class="actions col">
+        <button id="openSortedBtn" class="ghost">Apri la cartella «Riordinati»</button>
+        <button id="undoBtn" class="ghost danger">Annulla tutto (rimetti come prima)</button>
+        <button id="againBtn" class="primary">Ok</button>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<div id="hist" class="drawer" hidden>
+  <div class="drawer-head"><h2>Cronologia e sacchetto</h2><button id="histClose" class="ghost">Chiudi</button></div>
+  <div id="bag" class="bag"></div>
+  <div id="histList"></div>
+</div>
+
+<footer>
+  Basato su <a href="https://github.com/muhraufan/robodust" target="_blank">RoboDust</a> di Muhammad Raufan Yusup (licenza MIT), rifatto per Windows con IA locale.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
