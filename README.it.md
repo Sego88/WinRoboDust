@@ -31,7 +31,7 @@ npm start
 npm run dist
 ```
 
-In `dist\` trovi `WinRoboDust-Setup-1.0.0.exe` (installatore) e `WinRoboDust-1.0.0-portable.exe` (non serve installarlo). L'exe non è firmato, quindi Windows SmartScreen può mostrare «PC protetto da Windows»: clicca «Ulteriori informazioni» e poi «Esegui comunque».
+In `dist\` trovi `WinRoboDust-Setup-1.1.0.exe` (installatore) e `WinRoboDust-1.1.0-portable.exe` (non serve installarlo). L'exe non è firmato, quindi Windows SmartScreen può mostrare «PC protetto da Windows»: clicca «Ulteriori informazioni» e poi «Esegui comunque».
 
 ### Configura l'IA
 

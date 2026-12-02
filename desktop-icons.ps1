@@ -3,12 +3,13 @@
 # Con -Serve: resta acceso e risponde a un comando JSON per riga su stdin (read | set | fg | usage).
 # Come funziona: la scrivania e' una ListView ("SysListView32") di Esplora risorse;
 # le parliamo con i messaggi standard LVM_* (gli stessi che usa Esplora quando trascini un'icona).
-param([switch]$Serve)
+# Con -Build: compila solo la DLL accanto allo script (la usa "npm run dist" per metterla nell'installer).
+param([switch]$Serve, [switch]$Build)
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object Text.UTF8Encoding $false
 [Console]::OutputEncoding = $utf8
 
-Add-Type -TypeDefinition @'
+$src = @'
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
@@ -152,6 +153,31 @@ public static class DeskIcons {
   }
 }
 '@
+
+# Compilare il C# (Add-Type) lancia csc.exe e cvtres.exe, che aprono ognuno una finestra di console
+# per un attimo. Per non farlo a ogni avvio, la DLL compilata si tiene e si riusa: prima quella
+# inclusa nell'installer, poi quella in %LOCALAPPDATA%\WinRoboDust; si compila solo se mancano.
+# Il nome contiene l'impronta del codice, cosi se il codice cambia si ricompila da solo.
+$src = $src -replace "`r", ''
+$sha = [Security.Cryptography.SHA256]::Create()
+$tag = -join ($sha.ComputeHash($utf8.GetBytes($src))[0..5] | ForEach-Object { $_.ToString('x2') })
+$name = "DeskIcons-$tag.dll"
+$cacheDir = Join-Path $env:LOCALAPPDATA 'WinRoboDust'
+function Build-Dll([string]$dll) {
+  $tmp = "$dll.$PID.tmp"
+  Add-Type -TypeDefinition $src -OutputAssembly $tmp -OutputType Library
+  Move-Item -LiteralPath $tmp -Destination $dll -Force
+}
+if ($Build) { Build-Dll (Join-Path $PSScriptRoot $name); exit }
+$dll = @((Join-Path $PSScriptRoot $name), (Join-Path $cacheDir $name)) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $dll) {
+  try {
+    New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+    $dll = Join-Path $cacheDir $name
+    Build-Dll $dll
+  } catch { $dll = $null }
+}
+if ($dll) { Add-Type -Path $dll } else { Add-Type -TypeDefinition $src }
 
 # quando hai usato per l'ultima volta programmi e documenti, dai dati che Windows tiene gia' sul PC:
 # - UserAssist (programmi e collegamenti avviati da Esplora/Start: nomi in ROT13, data a byte 60)

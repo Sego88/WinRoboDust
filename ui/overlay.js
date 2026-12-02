@@ -19,11 +19,13 @@ const robotEl = $('robot'), dockEl = $('dock'), bubble = $('bubble'), panel = $(
 // ---------- clic: la finestra riceve il mouse solo sopra robot / base / pannello ----------
 let interactive = false;
 let dragging = false;
-window.addEventListener('mousemove', (e) => {
+function hoverAt(x, y) {
   if (dragging) return;   // mentre trascini la base la finestra resta "cliccabile"
-  const on = !!(document.elementFromPoint(e.clientX, e.clientY) || document.body).closest('.hit');
+  const on = x >= 0 && !!(document.elementFromPoint(x, y) || document.body).closest('.hit');
   if (on !== interactive) { interactive = on; api.setInteractive(on); }
-});
+}
+window.addEventListener('mousemove', (e) => hoverAt(e.clientX, e.clientY));
+api.onCursor(hoverAt);   // arriva anche quando la finestra non riceve il mouse
 document.addEventListener('mouseleave', () => { if (interactive) { interactive = false; api.setInteractive(false); } });
 
 // ---------- posizioni ----------
@@ -40,7 +42,16 @@ function layout() {
 // il pannello si apre accanto alla base, sopra o sotto a seconda di dove sta
 function placePanel() {
   if (panel.classList.contains('hidden')) return;
-  const r = dockEl.getBoundingClientRect(), W = innerWidth, H = innerHeight, pw = 350;
+  const W = innerWidth, H = innerHeight, pw = 350;
+  if (state.panelPos) {   // spostato a mano: resta dove l'hai messo, indipendente dalla base
+    const ph = Math.min(panel.offsetHeight || 300, H - 16);
+    panel.style.right = 'auto'; panel.style.bottom = 'auto';
+    const top = clamp(state.panelPos.fy * H, 8, Math.max(8, H - ph - 8));
+    panel.style.left = clamp(state.panelPos.fx * W, 8, W - pw - 8) + 'px';
+    panel.style.top = top + 'px'; panel.style.maxHeight = (H - top - 8) + 'px';
+    return;
+  }
+  const r = dockEl.getBoundingClientRect();
   panel.style.right = 'auto';
   panel.style.left = clamp(r.right - pw, 8, W - pw - 8) + 'px';
   if (r.top + r.height / 2 > H / 2) {
@@ -173,21 +184,82 @@ async function aiInit() {
     pill.classList.toggle('on', !!s.available);
     pill.title = s.available ? 'Il modello gira sul tuo PC (Ollama): legge solo i nomi dei file' : (s.error || '');
   } catch { pill.textContent = 'IA spenta'; }
+  updateTps();
 }
+async function updateTps() {
+  let t = null;
+  try { t = await api.aiTps(); } catch {}
+  if (!t && state.aiMeta && state.aiMeta.tps) t = state.aiMeta.tps;
+  $('statTps').textContent = t ? String(t) : (state.ai ? '—' : 'off');
+}
+setInterval(() => { if (!panel.classList.contains('hidden')) updateTps(); }, 3000);
 async function aiComments(items) {
   if (!state.ai) return null;
-  try { return await api.aiComments(items.map((i) => ({ name: i.name, target: i.target || '' }))); } catch { return null; }
+  try { return await api.aiComments(items.map((i) => ({ name: i.name, target: i.target || '' }))); } catch { return null; } finally { updateTps(); }
 }
 
 // ---------- pannello ----------
 function openPanel(viewName) {
   state.panelView = viewName || 'home';
   panel.classList.remove('hidden');
-  placePanel(); renderMap(); updateMeters();
+  placePanel(); renderMap(); updateMeters(); updateTps();
   if (state.panelView === 'home') renderHome();
+  requestAnimationFrame(placePanel);   // ora che conosco l'altezza vera
 }
 function closePanel() { panel.classList.add('hidden'); interactive = false; api.setInteractive(false); }
 $('closePanel').onclick = closePanel;
+
+// ---------- trasparenza del vetro ----------
+const opSlider = $('opacity');
+function applyOpacity(v) {
+  v = clamp(+v || 0.72, 0.15, 1);
+  document.documentElement.style.setProperty('--alpha', v.toFixed(2));
+  opSlider.value = Math.round(v * 100); $('opacityTxt').textContent = Math.round(v * 100) + '%';
+  return v;
+}
+opSlider.addEventListener('input', () => applyOpacity(opSlider.value / 100));
+opSlider.addEventListener('change', () => api.setSettings({ opacity: applyOpacity(opSlider.value / 100) }));
+opSlider.addEventListener('wheel', (e) => { e.preventDefault(); const v = applyOpacity(opSlider.value / 100 + (e.deltaY < 0 ? .05 : -.05)); clearTimeout(opSlider._t); opSlider._t = setTimeout(() => api.setSettings({ opacity: v }), 300); }, { passive: false });
+
+// ---------- pannello compatto ----------
+function setCompact(on, save) {
+  panel.classList.toggle('compact', !!on);
+  $('btnCompact').textContent = on ? '▴' : '▾';
+  $('btnCompact').title = on ? 'Espandi il pannello' : 'Comprimi il pannello';
+  if (save) api.setSettings({ panelCompact: !!on });
+  requestAnimationFrame(placePanel);
+}
+$('btnCompact').onclick = () => setCompact(!panel.classList.contains('compact'), true);
+
+// ---------- pannello libero: si trascina dall'intestazione ----------
+const panelHead = panel.querySelector('header');
+panelHead.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || e.target.closest('button, input, a')) return;
+  const r = panel.getBoundingClientRect(), sx = e.clientX, sy = e.clientY, id = e.pointerId;
+  let moved = false;
+  const move = (ev) => {
+    const dx = ev.clientX - sx, dy = ev.clientY - sy;
+    if (!moved) { if (Math.hypot(dx, dy) < 4) return; moved = true; dragging = true; panel.classList.add('moving'); try { panelHead.setPointerCapture(id); } catch {} }
+    panel.style.right = 'auto'; panel.style.bottom = 'auto';
+    const top = clamp(r.top + dy, 8, innerHeight - 60);
+    panel.style.left = clamp(r.left + dx, 8, innerWidth - r.width - 8) + 'px';
+    panel.style.top = top + 'px'; panel.style.maxHeight = (innerHeight - top - 8) + 'px';
+  };
+  const up = () => {
+    panelHead.removeEventListener('pointermove', move); panelHead.removeEventListener('pointerup', up); panelHead.removeEventListener('pointercancel', up);
+    try { panelHead.releasePointerCapture(id); } catch {}
+    dragging = false; panel.classList.remove('moving');
+    if (!moved) return;
+    const p = panel.getBoundingClientRect();
+    state.panelPos = { fx: p.left / innerWidth, fy: p.top / innerHeight };
+    api.setSettings({ panelPos: state.panelPos });
+  };
+  panelHead.addEventListener('pointermove', move); panelHead.addEventListener('pointerup', up); panelHead.addEventListener('pointercancel', up);
+});
+panelHead.addEventListener('dblclick', (e) => { if (!e.target.closest('button, input')) setCompact(!panel.classList.contains('compact'), true); });
+
+// ---------- tasto destro su robot, base o intestazione: tutte le impostazioni ----------
+for (const t of [robotEl, dockEl, panelHead]) t.addEventListener('contextmenu', (e) => { e.preventDefault(); api.showMenu(); });
 function updateStats() { $('statFiles').textContent = state.statsLabel || String(state.stats.files); $('statSpace').textContent = fmtSize(state.stats.space); }
 
 async function renderHome() {
@@ -253,7 +325,10 @@ function renderConfirm(items, onGo) {
     const img = it.icon ? Object.assign(el('img'), { src: it.icon, alt: '' }) : el('span', 'em', it.isDir ? '📁' : '📄');
     row.append(cb, img, el('span', 'nm', it.label));
     row.title = it.name + (it.target ? `\n→ ${it.target}` : '');
-    if (it.blocked) row.append(el('span', 'why', it.blocked));
+    if (!it.blocked || it.fav) row.append(favButton(it.name, it.label, !!it.fav, (on) => {
+      it.fav = on; it.blocked = on ? '⭐ preferito' : null; if (on) { cb.checked = false; cb.disabled = true; row.classList.add('off'); } else { cb.disabled = false; row.classList.remove('off'); }
+    }));
+    if (it.blocked && !it.fav) row.append(el('span', 'why', it.blocked));
     else if (it.category === 'Collegamenti') {
       const sel = el('select'); for (const g of GROUPS) sel.append(Object.assign(el('option', null, g), { value: g }));
       sel.value = it.group || it.guess || 'Altro'; sel.onchange = () => { it.group = sel.value; it.userGroup = true; };
@@ -508,6 +583,10 @@ api.onCmd((c) => {
   else if (c === 'resize') { layout(); if (!state.busy) { const p = parkPoint(); state.x = p.x; state.y = p.y; drawRobot(); } refreshZones(); }
   else if (c === 'arrange') { state.pendingConfirm = false; arrange(); }
   else if (c === 'restoreLayout') restoreLayout();
+  else if (c === 'opacity') api.getSettings().then((s) => applyOpacity(s.opacity ?? 0.72));
+  else if (c === 'compact') api.getSettings().then((s) => setCompact(!!s.panelCompact, false));
+  else if (c === 'panelReset') { state.panelPos = null; placePanel(); if (panel.classList.contains('hidden')) openPanel('home'); }
+  else if (c === 'zoneNew') addZone();
   else if (c === 'zones') api.getSettings().then((s) => { state.showZones = s.showZones !== false; renderZones(); renderDust(); });
 });
 
@@ -593,10 +672,11 @@ async function arrange(afterClean) {
   const todo = plan.items.filter((m) => Math.hypot(m.from.x - m.to.x, m.from.y - m.to.y) > 20);
   if (!todo.length) {
     await api.arrangeDone().then((d) => { state.zones = d.zones || []; renderZones(); }).catch(() => {});
-    state.busy = false; say('Le icone sono già in ordine per tipo 👌', '', 4000); dockIdle(); setMood('happy');
+    state.busy = false; say(plan.kept ? 'Le icone sono già nelle tue aree: non tocco niente 👌' : 'Le icone sono già in ordine per tipo 👌', '', 4000); dockIdle(); setMood('happy');
     setTimeout(() => !state.busy && setMood('sleep'), 4500); return;
   }
-  say(`Riordino ${todo.length} icone in ${plan.zones.length} zone. Spingo io! 💪`, '', 4000);
+  if (plan.kept) say(`Le ${plan.kept} icone che hai già sistemato nelle aree restano dove sono. Porto le altre ${todo.length} nelle aree affini` + (plan.ai ? ' (ha scelto l\'IA)' : '') + (plan.fresh ? ` e in ${plan.fresh} aree nuove` : '') + '. Spingo io! 💪', '', 6000);
+  else say(`Riordino ${todo.length} icone in ${plan.zones.length} zone. Spingo io! 💪`, '', 4000);
   // le zone si vedono subito, cosi si capisce dove va ogni icona
   state.zones = plan.zones; renderZones();
   const route = routeFrom({ x: state.x, y: state.y }, todo.map((m) => ({ ...m, rect: m.from })));
@@ -650,10 +730,22 @@ function renderZones() {
     d.style.setProperty('--h', hueOf(i));
     d.style.left = z.rect.x + 'px'; d.style.top = z.rect.y + 'px';
     d.style.width = z.rect.w + 'px'; d.style.height = z.rect.h + 'px';
-    const t = el('div', 'zone-tag hit', z.name); t.append(el('small', '', String(z.count)));
-    t.title = 'Trascina per spostare il riquadro con le sue icone';
+    if (z.manual) d.classList.add('manual');
+    const t = el('div', 'zone-tag hit', z.label || z.name); t.append(el('small', '', String(z.count)));
+    t.title = 'Trascina per spostare · doppio clic per rinominare';
     t.addEventListener('pointerdown', (e) => zoneDragStart(e, i, d, t));
+    t.addEventListener('dblclick', (e) => { e.preventDefault(); renameZone(i, t); });
+    const x = el('button', 'zone-x', '✕'); x.title = 'Elimina l\'area (le icone restano dove sono)';
+    x.addEventListener('pointerdown', (e) => e.stopPropagation());
+    x.addEventListener('dblclick', (e) => e.stopPropagation());
+    x.addEventListener('click', (e) => { e.stopPropagation(); deleteZone(i, x); });
+    t.append(x);
     d.append(t);
+    for (const dir of ['e', 'w', 's', 'se', 'sw']) {
+      const h = el('div', 'zrs hit ' + dir); h.title = 'Trascina per ridimensionare l\'area';
+      h.addEventListener('pointerdown', (e) => zoneResizeStart(e, i, d, h, dir));
+      d.append(h);
+    }
     L.append(d);
   });
 }
@@ -686,7 +778,82 @@ function zoneDragStart(e, i, box, handle) {
   };
   handle.addEventListener('pointermove', move); handle.addEventListener('pointerup', up); handle.addEventListener('pointercancel', up);
 }
+// ridimensionare un'area trascinandone i bordi (le icone non si spostano)
+let zresize = null;
+function zoneResizeStart(e, i, box, handle, dir) {
+  if (e.button !== 0 || state.busy) return;
+  e.stopPropagation();
+  const r0 = { x: box.offsetLeft, y: box.offsetTop, w: box.offsetWidth, h: box.offsetHeight }, sx = e.clientX, sy = e.clientY;
+  let rect = { ...r0 };
+  zresize = { i }; dragging = true;
+  try { handle.setPointerCapture(e.pointerId); } catch {}
+  box.classList.add('resizing');
+  const move = (ev) => {
+    const dx = ev.clientX - sx, dy = ev.clientY - sy;
+    rect = { ...r0 };
+    if (dir.includes('e')) rect.w = Math.max(70, r0.w + dx);
+    if (dir.includes('w')) { const w = Math.max(70, r0.w - dx); rect.x = r0.x + r0.w - w; rect.w = w; }
+    if (dir.includes('s')) rect.h = Math.max(80, r0.h + dy);
+    box.style.left = rect.x + 'px'; box.style.width = rect.w + 'px'; box.style.height = rect.h + 'px';
+  };
+  const up = async (ev) => {
+    handle.removeEventListener('pointermove', move); handle.removeEventListener('pointerup', up); handle.removeEventListener('pointercancel', up);
+    try { handle.releasePointerCapture(ev.pointerId); } catch {}
+    dragging = false;
+    box.classList.remove('resizing'); box.classList.add('saving');
+    let r;
+    try { r = await api.zoneResize(i, rect); } catch (err) { r = { error: err.message }; }
+    zresize = null;
+    if (r && r.error) say(r.error, '', 4000);
+    if (r && r.zones) state.zones = r.zones;
+    renderZones(); renderMap();
+  };
+  handle.addEventListener('pointermove', move); handle.addEventListener('pointerup', up); handle.addEventListener('pointercancel', up);
+}
+// rinominare: doppio clic sul titolo (la finestra prende la tastiera solo per il tempo necessario)
+let zedit = false;
+function renameZone(i, tag) {
+  const z = state.zones[i];
+  if (!z || zedit) return;
+  zedit = true;
+  const inp = el('input', 'zone-input'); inp.value = z.label || z.name; inp.maxLength = 40;
+  tag.replaceChildren(inp);
+  api.keyboard(true);
+  setTimeout(() => { inp.focus(); inp.select(); }, 60);
+  let done = false;
+  const finish = async (save) => {
+    if (done) return; done = true;
+    api.keyboard(false);
+    if (save && inp.value.trim() !== (z.label || z.name)) {
+      try { const r = await api.zoneRename(i, inp.value); if (r && r.zones) state.zones = r.zones; if (r && r.error) say(r.error, '', 3000); } catch {}
+    }
+    zedit = false; renderZones(); renderMap();
+  };
+  inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') finish(true); else if (e.key === 'Escape') finish(false); e.stopPropagation(); });
+  inp.addEventListener('blur', () => finish(true));
+  inp.addEventListener('pointerdown', (e) => e.stopPropagation());
+}
+// eliminare: primo clic arma il pulsante, il secondo conferma (niente finestre di dialogo)
+async function deleteZone(i, btn) {
+  if (!btn.classList.contains('armed')) {
+    btn.classList.add('armed'); btn.textContent = 'Elimina?';
+    setTimeout(() => { btn.classList.remove('armed'); btn.textContent = '✕'; }, 3000);
+    return;
+  }
+  try { const r = await api.zoneDelete(i); if (r && r.zones) state.zones = r.zones; } catch {}
+  renderZones(); renderMap();
+}
+async function addZone() {
+  let r;
+  try { r = await api.zoneAdd(); } catch (err) { r = { error: err.message }; }
+  if (r && r.error) return say(r.error, '', 4000);
+  state.showZones = true; state.zones = r.zones; renderZones(); renderMap();
+  say('Ecco una nuova area: trascina i bordi per ingrandirla e dalle un nome ✏️', '', 4500);
+  const tag = $('zones').children[r.idx] && $('zones').children[r.idx].querySelector('.zone-tag');
+  if (tag) renameZone(r.idx, tag);
+}
 async function refreshZones() {
+  if (zedit || zresize || zdrag) return;
   try { state.zones = await api.zonesGet(); } catch { state.zones = []; }
   renderZones(); renderMap();
 }
@@ -720,6 +887,21 @@ setInterval(async () => {
   if (fg && tick % 8 === 0 && state.zones.length) refreshZones();
 }, 1500);
 
+// ⭐ preferito: resta sempre sul desktop (niente polvere, il robot non lo porta in base)
+function favButton(name, label, on, after) {
+  const b = el('button', 'fav' + (on ? ' on' : ''), on ? '★' : '☆');
+  const tip = () => { b.title = b.classList.contains('on') ? 'Preferita: resta sul desktop. Clic per togliere' : 'Segna come preferita: resta sempre sul desktop e non prende polvere'; };
+  tip();
+  b.onclick = async (e) => {
+    e.stopPropagation();
+    let r; try { r = await api.favToggle(name); } catch { return; }
+    b.classList.toggle('on', r.on); b.textContent = r.on ? '★' : '☆'; tip();
+    say(r.on ? `«${label}» è tra le preferite: resta sul desktop ⭐` : `«${label}» non è più tra le preferite.`, '', 2600);
+    if (after) after(r.on);
+  };
+  return b;
+}
+
 // ---------- sezioni del pannello ----------
 function renderDustSection() {
   const list = state.dust;
@@ -728,7 +910,9 @@ function renderDustSection() {
   view.append(t);
   for (const d of list.slice(0, 8)) {
     const row = el('div', 'row dust-row');
-    row.append(el('span', 'em', ['', '·', '∴', '⁂'][d.level]), el('span', 'nm', d.label), el('span', 'days', d.days > 3650 ? 'mai' : d.days + ' gg'));
+    row.append(el('span', 'em', ['', '·', '∴', '⁂'][d.level]), el('span', 'nm', d.label), el('span', 'days', d.days > 3650 ? 'mai' : d.days + ' gg'), favButton(d.name, d.label, false, () => {
+      state.dust = state.dust.filter((x) => x !== d); renderDust(); row.remove();
+    }));
     view.append(row);
   }
   const acts = el('div', 'bottom-actions');
@@ -781,7 +965,7 @@ async function renderMap() {
     const h = hueOf(i);
     m.append(sv('rect', { x: z.rect.x - 4, y: z.rect.y, width: z.rect.w + 8, height: z.rect.h, rx: 14,
       fill: `hsla(${h},60%,55%,.2)`, stroke: `hsla(${h},70%,65%,.65)`, 'stroke-width': 3 }));
-    const s = el('span', null, `${z.name} ${z.count}`); s.style.setProperty('--h', h); legend.append(s);
+    const s = el('span', null, `${z.label || z.name} ${z.count}`); s.style.setProperty('--h', h); legend.append(s);
   });
   if (!Object.keys(state.icons).length) await refreshIcons();
   const dots = sv('g', { fill: '#c9d1dc', 'fill-opacity': '.55' });
@@ -818,7 +1002,10 @@ setInterval(() => {
 
 // ---------- avvio ----------
 (async function boot() {
-  try { const s = await api.getSettings(); state.dockPos = s.dockPos || null; state.showZones = s.showZones !== false; } catch {}
+  try {
+    const s = await api.getSettings(); state.dockPos = s.dockPos || null; state.showZones = s.showZones !== false;
+    state.panelPos = s.panelPos || null; applyOpacity(s.opacity ?? 0.72); setCompact(!!s.panelCompact, false);
+  } catch {}
   layout();
   const p = parkPoint(); state.x = p.x; state.y = p.y; drawRobot();
   try { const d = await api.dockList(); state.dockCount = d.items.length; } catch {}
@@ -830,3 +1017,29 @@ setInterval(() => {
   refreshZones();
   setTimeout(refreshDust, 4000);
 })();
+
+// ---------- trascina e rilascia sul desktop ----------
+// La finestra trasparente copre tutto lo schermo: Windows consegna a lei il rilascio delle icone.
+// Lo accettiamo (come copia, così la sorgente non cancella mai niente) e chiediamo a main di
+// mettere l'icona nella cella sotto il cursore, per esempio dentro un'area come «CAD & 3D».
+const isFileDrag = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+for (const ev of ['dragenter', 'dragover']) {
+  document.addEventListener(ev, (e) => {
+    if (!isFileDrag(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+}
+document.addEventListener('drop', async (e) => {
+  if (!isFileDrag(e)) return;
+  e.preventDefault();
+  const paths = [...e.dataTransfer.files].map((f) => api.pathForFile(f)).filter(Boolean);
+  if (!paths.length) return;
+  const x = e.clientX, y = e.clientY;
+  let r;
+  try { r = await api.deskDrop(paths, x, y); } catch (err) { r = { error: String(err.message || err) }; }
+  if (r && r.error) say(r.error, '', 6000);
+  else if (r && r.moved) say(r.zone ? `Messo in «${r.zone}» 👍` + (r.grown ? " (era piena: l'ho allungata)" : '') : "Fatto, l'ho messo lì 👍", '', 3000);
+  await refreshIcons();
+  await refreshZones();
+});

@@ -111,8 +111,14 @@
     <header>
       <div class="brand"><span class="dot"></span>WinRoboDust</div>
       <span id="aiPill" class="pill">IA…</span>
+      <button id="btnCompact" class="icon-btn" title="Comprimi il pannello">▾</button>
       <button id="closePanel" class="icon-btn" title="Chiudi">✕</button>
     </header>
+    <div class="glassrow" title="Trasparenza del vetro (pannello e aree)">
+      <small>VETRO</small>
+      <input id="opacity" type="range" min="15" max="100" step="1" value="72" aria-label="Trasparenza del vetro">
+      <b id="opacityTxt">72%</b>
+    </div>
     <div class="mapbox">
       <svg id="map" aria-label="Mappa del desktop"></svg>
       <div class="maplegend" id="mapLegend"></div>
@@ -124,6 +130,7 @@
     <div class="stats">
       <div><small>FILE RACCOLTI</small><b id="statFiles">0</b></div>
       <div><small>SPAZIO LIBERATO</small><b id="statSpace">0 B</b></div>
+      <div title="Velocità dell'IA locale nell'ultima risposta"><small>IA TOK/S</small><b id="statTps">—</b></div>
     </div>
     <div class="actions">
       <button id="btnClean" class="primary">Avvia Pulizia</button>

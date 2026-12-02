@@ -31,6 +31,9 @@ function refreshExclude() {
   NEVER = [...EXCLUDE, ...NEVER_BASE];
 }
 const userExcluded = (p) => EXCLUDE.some((re) => re.test(p));
+// PREFERITI: app/file che restano sempre sul desktop (niente polvere, il robot non li porta mai in base)
+const favKey = (n) => stripExt(String(n || '')).toLowerCase();
+const isFav = (n) => (readSettings().favorites || []).includes(favKey(n));
 refreshExclude();
 const desktopDir = () => app.getPath('desktop');
 const inside = (p, d) => { const a = path.resolve(p).toLowerCase(), b = path.resolve(d).toLowerCase(); return a === b || a.startsWith(b + path.sep); };
@@ -42,11 +45,27 @@ function createOverlay() {
     x: wa.x, y: wa.y, width: wa.width, height: wa.height,
     transparent: true, frame: false, resizable: false, movable: false, hasShadow: false,
     skipTaskbar: true, focusable: false, show: false, backgroundColor: '#00000000',
-    alwaysOnTop: readSettings().onTop !== false,
+    alwaysOnTop: false,                           // sta sopra il desktop ma SEMPRE sotto le altre app
     title: 'WinRoboDust',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
   });
   win.setIgnoreMouseEvents(true, { forward: true });
+  // Con la finestra NON in primo piano, Windows non inoltra i movimenti del mouse alla pagina
+  // (forward:true non basta): leggiamo il cursore qui e lo passiamo all'overlay, che decide se
+  // rendersi cliccabile. Dove un'altra app copre il robot, i clic vanno comunque a quell'app.
+  let lastCur = '';
+  const curTimer = setInterval(() => {
+    if (!win || win.isDestroyed()) return clearInterval(curTimer);
+    if (!win.isVisible()) return;
+    const p = screen.getCursorScreenPoint(), b = win.getBounds();
+    const x = p.x - b.x, y = p.y - b.y, k = x + ',' + y;
+    if (k === lastCur) return;
+    lastCur = k;
+    if (x >= 0 && y >= 0 && x < b.width && y < b.height) win.webContents.send('cursor', x, y);
+    else win.webContents.send('cursor', -1, -1);
+  }, 50);
+  // «Mostra desktop» (Win+D) non deve far sparire il robot: se Windows riduce a icona l'overlay, torna subito
+  win.on('minimize', () => setTimeout(() => { if (win && !win.isDestroyed()) { win.restore(); win.showInactive(); } }, 80));
   win.loadFile(path.join(__dirname, 'ui', 'overlay.html'));
   win.once('ready-to-show', () => { win.showInactive(); console.log('[overlay] visibile', JSON.stringify(win.getBounds())); });
   win.webContents.on('console-message', (e) => { if (e.level === 'warning' || e.level === 'error') console.log(`[overlay ${e.level}] ${e.message} (${path.basename(e.sourceId || '')}:${e.lineNumber})`); });
@@ -68,10 +87,20 @@ function createOverlay() {
 
 function send(cmd) { if (win && !win.isDestroyed()) win.webContents.send('cmd', cmd); }
 
-function createTray() {
-  tray = new Tray(nativeImage.createFromPath(path.join(__dirname, 'ui', 'icon.png')).resize({ width: 16, height: 16 }));
-  tray.setToolTip('WinRoboDust — il robottino del desktop');
-  const build = () => Menu.buildFromTemplate([
+// AVVIO CON WINDOWS: in sviluppo (non installato) electron.exe deve ricevere la cartella dell'app
+const loginOpts = () => (app.isPackaged ? {} : { path: process.execPath, args: [path.resolve(__dirname)] });
+const startsWithWindows = () => { try { return !!app.getLoginItemSettings(loginOpts()).openAtLogin; } catch { return false; } };
+function setStartWithWindows(on) { try { app.setLoginItemSettings({ openAtLogin: !!on, ...loginOpts() }); } catch (e) { console.log('[login]', e.message); } }
+
+// trasparenza del vetro (pannello e riquadri): 0.15 = quasi invisibile, 1 = pieno
+const OPACITY_STEPS = [0.2, 0.35, 0.5, 0.65, 0.8, 1];
+const opacityNow = () => { const v = +readSettings().opacity; return Number.isFinite(v) && v > 0 ? v : 0.72; };
+function setOpacity(v) { writeSettings({ ...readSettings(), opacity: v }); send('opacity'); }
+
+// il MENU con tutte le impostazioni: lo stesso nell'icona vicino all'orologio e col tasto destro su robot / base
+function menuTemplate() {
+  const st = readSettings(), op = opacityNow();
+  return [
     { label: 'Avvia pulizia', click: () => send('clean') },
     { label: 'Demo (file finti)', click: () => send('demo') },
     { label: 'Apri la base (file raccolti)', click: () => send('panel') },
@@ -82,16 +111,30 @@ function createTray() {
     { type: 'separator' },
     { label: 'Riordina le icone per tipo', click: () => send('arrange') },
     { label: 'Ripristina la disposizione delle icone', click: () => send('restoreLayout') },
-    { label: 'Mostra zone e polvere', type: 'checkbox', checked: readSettings().showZones !== false, click: (m) => { writeSettings({ ...readSettings(), showZones: m.checked }); send('zones'); } },
+    { label: 'Mostra zone e polvere', type: 'checkbox', checked: st.showZones !== false, click: (m) => { writeSettings({ ...readSettings(), showZones: m.checked }); send('zones'); } },
+    { label: '➕ Nuova area', click: () => send('zoneNew') },
     { type: 'separator' },
-    { label: 'Sempre in primo piano', type: 'checkbox', checked: readSettings().onTop !== false, click: (m) => { writeSettings({ ...readSettings(), onTop: m.checked }); win.setAlwaysOnTop(m.checked); } },
-    { label: 'Nascondi il robot', type: 'checkbox', checked: false, click: (m) => (m.checked ? win.hide() : win.showInactive()) },
+    { label: 'Trasparenza del vetro', submenu: OPACITY_STEPS.map((v) => ({
+      label: v === 1 ? 'Pieno (100%)' : `${Math.round(v * 100)}%`, type: 'radio', checked: Math.abs(op - v) < 0.075, click: () => setOpacity(v) })) },
+    { label: 'Pannello compatto', type: 'checkbox', checked: !!st.panelCompact, click: (m) => { writeSettings({ ...readSettings(), panelCompact: m.checked }); send('compact'); } },
+    { label: 'Riporta il pannello accanto alla base', click: () => { const s = readSettings(); delete s.panelPos; writeSettings(s); send('panelReset'); } },
+    { type: 'separator' },
+    { label: 'Avvia all\'avvio di Windows', type: 'checkbox', checked: startsWithWindows(), click: (m) => { setStartWithWindows(m.checked); refreshTray(); } },
+    { label: 'Nascondi il robot', type: 'checkbox', checked: !!(win && !win.isDestroyed() && !win.isVisible()), click: (m) => { m.checked ? win.hide() : win.showInactive(); refreshTray(); } },
     { label: 'Apri la cartella della base', click: () => { fs.mkdirSync(DOCK, { recursive: true }); shell.openPath(DOCK); } },
     { type: 'separator' },
     { label: 'Esci', click: () => app.quit() },
-  ]);
-  tray.setContextMenu(build());
+  ];
+}
+function refreshTray() { if (tray && !tray.isDestroyed()) tray.setContextMenu(Menu.buildFromTemplate(menuTemplate())); }
+
+function createTray() {
+  tray = new Tray(nativeImage.createFromPath(path.join(__dirname, 'ui', 'icon.png')).resize({ width: 16, height: 16 }));
+  tray.setToolTip('WinRoboDust — il robottino del desktop');
+  refreshTray();
   tray.on('click', () => send('panel'));
+  // il menu si ricostruisce ogni volta: le spunte restano allineate a quello che cambi altrove
+  tray.on('right-click', refreshTray);
 }
 
 // ---------- CATALOGO FOTO (solo indice: niente viene spostato, copiato o cancellato) ----------
@@ -254,6 +297,8 @@ app.on('second-instance', (_e, argv) => { if (argv.includes('--setup')) return o
 app.whenReady().then(() => {
   nativeTheme.themeSource = 'dark';
   fs.mkdirSync(BASE, { recursive: true });
+  // l'opzione «sempre in primo piano» non esiste piu': si toglie dalle impostazioni salvate
+  { const s = readSettings(); if ('onTop' in s) { delete s.onTop; writeSettings(s); } }
   DOCK = path.join(desktopDir(), ops.SORT_FOLDER);
   ops.init(BASE, { trashItem: (p) => shell.trashItem(p), readShortcutLink: (p) => shell.readShortcutLink(p) });
   createOverlay();
@@ -311,7 +356,16 @@ const guessGroup = (n) => (GUESS.find(([, re]) => re.test(n)) || ['Altro'])[0];
 const setIgnore = (ignore) => { if (win && !win.isDestroyed()) win.setIgnoreMouseEvents(ignore, { forward: true }); };
 ipcMain.on('mouse', (_e, interactive) => setIgnore(!interactive));
 ipcMain.handle('settings:get', () => readSettings());
-ipcMain.handle('settings:set', (_e, s) => { writeSettings({ ...readSettings(), ...s }); return true; });
+ipcMain.handle('settings:set', (_e, s) => { writeSettings({ ...readSettings(), ...s }); refreshTray(); return true; });
+// tasto destro su robot o base: lo stesso menu dell'icona vicino all'orologio
+ipcMain.on('menu:popup', () => { if (win && !win.isDestroyed()) Menu.buildFromTemplate(menuTemplate()).popup({ window: win }); });
+// la finestra di solito non prende la tastiera (non ruba il fuoco): solo mentre rinomini un'area
+ipcMain.on('keyboard', (_e, on) => {
+  if (!win || win.isDestroyed()) return;
+  win.setFocusable(!!on);
+  if (on) win.focus(); else win.blur();
+});
+ipcMain.handle('ai:tps', () => llm.getState().tps || null);
 
 // scansione della Scrivania + dove sta ogni icona
 ipcMain.handle('desk:scan', async () => {
@@ -326,13 +380,14 @@ ipcMain.handle('desk:scan', async () => {
     const rect = findIcon(icons, it.name);
     if (!rect) continue;                                  // non visibile su questo schermo
     const never = NEVER.some((re) => re.test(it.name));
+    const fav = isFav(it.name);
     let icon = null;
     if (!it.cloudOnly) { try { icon = (await app.getFileIcon(it.path, { size: 'large' })).toDataURL(); } catch {} }
     out.push({
       path: it.path, name: it.name, label: it.category === 'Collegamenti' ? stripExt(it.name) : it.name,
       size: it.size, isDir: it.isDir, category: it.category, cloudOnly: it.cloudOnly,
       target: it.linkTarget ? path.basename(it.linkTarget) : '', broken: !!it.flags.brokenLink, duplicateOf: it.flags.duplicateOf || null,
-      blocked: never ? 'escluso dalle regole di casa' : it.protected ? ({ recent: 'modificato da poco', office: 'aperto in Office', git: 'progetto git', open: 'in uso' }[it.protected] || it.protected) : null,
+      fav, blocked: never ? 'escluso dalle regole di casa' : fav ? '⭐ preferito' : it.protected ? ({ recent: 'modificato da poco', office: 'aperto in Office', git: 'progetto git', open: 'in uso' }[it.protected] || it.protected) : null,
       icon, rect, guess: it.category === 'Collegamenti' ? guessGroup(it.name + ' ' + (it.linkTarget || '')) : it.category,
     });
   }
@@ -423,12 +478,28 @@ function gridOf(raw, pw) {
   const oy = mode(raw.items.map((i) => ((i.y % cy) + cy) % cy));
   const c0 = Math.ceil((pw.x - ox) / cx), r0 = Math.ceil((pw.y - oy) / cy);
   const c1 = Math.floor((pw.x + pw.width - cx - ox) / cx), r1 = Math.floor((pw.y + pw.height - (cy - 8) - oy) / cy);
+  const iw = Math.min(cx, mode(raw.items.map((i) => i.w || 0)) || cx - 1);   // larghezza tipica di un'icona
   return {
-    cx, cy, cols: c1 - c0 + 1, rows: r1 - r0 + 1,
+    cx, cy, iw, cols: c1 - c0 + 1, rows: r1 - r0 + 1,
     xy: (c, r) => ({ x: ox + (c0 + c) * cx, y: oy + (r0 + r) * cy }),
     cell: (x, y) => ({ c: Math.round((x - ox) / cx) - c0, r: Math.round((y - oy) / cy) - r0 }),
   };
 }
+
+// GEOMETRIA UNICA DELLE AREE (automatiche, fatte a mano, ridimensionate, spostate): i bordi seguono le colonne
+// della griglia e sopra la prima riga di icone c'e' una fascia per il titolo. Nell'overlay il titolo e' alto 37 px
+// (DIP, vedi .zone-tag in overlay.css): qui serve in pixel fisici, quindi dipende dal ridimensionamento di Windows.
+const zoneTitle = () => Math.round(37 * (screen.getPrimaryDisplay().scaleFactor || 1));
+function zoneBox(g, c, r, cols, rows) {
+  const p = g.xy(c, r), T = zoneTitle();
+  return { x: p.x - Math.round((g.cx - g.iw) / 2), y: p.y - T, w: cols * g.cx, h: rows * g.cy + T - 14 };
+}
+// un rettangolo qualsiasi -> l'area allineata piu' vicina (stesse colonne/righe di icone)
+function snapZone(g, ph) {
+  const T = zoneTitle(), a = g.cell(ph.x + Math.round((g.cx - g.iw) / 2), ph.y + T);
+  return zoneBox(g, a.c, a.r, Math.max(1, Math.round(ph.w / g.cx)), Math.max(1, Math.round((ph.h - T + 14) / g.cy)));
+}
+const sameRect = (a, b) => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
 
 // in che zona va ogni icona
 async function zoneMap() {
@@ -442,11 +513,10 @@ async function zoneMap() {
     if (NEVER.some((re) => re.test(name))) return { zone: null };
     const it = by.get(low);
     if (it) {
-      if (it.category === 'Collegamenti') return { zone: 'Programmi', key: guessGroup(it.name + ' ' + (it.linkTarget || '')) + ' ' + low };
+      if (it.category === 'Collegamenti') { const gr = guessGroup(it.name + ' ' + (it.linkTarget || '')); return { zone: 'Programmi', group: gr, key: gr + ' ' + low }; }
       return { zone: ZONES.includes(it.category) ? it.category : 'Altro', key: low };
     }
-    if (pub.includes(low) || pub.includes(low + '.lnk') || pub.includes(low + '.url')) return { zone: 'Programmi', key: guessGroup(name) + ' ' + low };
-    if (pub.some((p) => stripExt(p) === low)) return { zone: 'Programmi', key: guessGroup(name) + ' ' + low };
+    if (pub.includes(low) || pub.includes(low + '.lnk') || pub.includes(low + '.url') || pub.some((p) => stripExt(p) === low)) return { zone: 'Programmi', group: guessGroup(name), key: guessGroup(name) + ' ' + low };
     return { zone: 'Sistema', key: low };   // Questo PC, Cestino, Rete...
   };
 }
@@ -478,14 +548,89 @@ ipcMain.handle('desk:arrange-plan', async (_e, reserved) => {
       if (p.x < b.x && p.x + g.cx > a.x && p.y < b.y && p.y + g.cy > a.y) used.add(c + ',' + r);
     }
   }
+  // LE AREE CHE CI SONO GIA' (fatte a mano o da un riordino precedente) restano dove sono
+  // e le icone che l'utente ha sistemato dentro NON si toccano. Si muovono solo le icone FUORI dalle aree:
+  // vanno nell'area piu' affine (decide l'IA locale se c'e', altrimenti le regole) e solo quelle che
+  // non c'entrano con nessuna area finiscono in riquadri nuovi.
+  const stNow = readSettings(), labels = stNow.zoneLabels || {};
+  const keep = (stNow.zones || []).map((z) => ({ ...z, phys: snapZone(g, z.phys) }));
+  const centerIn = (ic, r) => { const cx = ic.x + (ic.w || 60) / 2, cy = ic.y + (ic.h || 60) / 2; return cx > r.x && cx < r.x + r.w && cy > r.y && cy < r.y + r.h; };
   const zoneOf = await zoneMap();
-  const groups = new Map();
+  const inAny = (ic) => keep.some((z) => centerIn(ic, z.phys));
+  const loose = [];
   for (const ic of icons) {
     const z = zoneOf(ic.name);
-    if (!z.zone) { const k = g.cell(ic.x, ic.y); used.add(k.c + ',' + k.r); continue; }   // le icone escluse non si toccano
-    if (!groups.has(z.zone)) groups.set(z.zone, []);
-    groups.get(z.zone).push({ ...ic, key: z.key });
+    if (!z.zone || inAny(ic)) { const k = g.cell(ic.x, ic.y); used.add(k.c + ',' + k.r); continue; }   // escluse o gia' in un'area: restano li'
+    loose.push({ ...ic, zone: z.zone, group: z.group, key: z.key });
   }
+  const kept = icons.filter((ic) => inAny(ic) && !NEVER.some((re) => re.test(ic.name))).length;
+  const members = keep.map((z) => icons.filter((ic) => centerIn(ic, z.phys) && !NEVER.some((re) => re.test(ic.name))).map((ic) => ({ name: ic.name, ...zoneOf(ic.name) })));
+  keep.forEach((z, j) => { z.count = members[j].length; });
+  const areaName = (z) => z.label || labels[z.name] || z.name;
+
+  // a quale area va ogni icona sciolta (-1 = nessuna: riquadro nuovo)
+  const target = new Map();
+  let aiUsed = false;
+  if (keep.length && loose.length && llm.getState().available) {
+    try {
+      const r = await llm.pickAreas(keep.map((z, j) => ({ name: areaName(z), members: members[j].map((m) => m.name) })),
+        loose.map((l) => ({ name: l.name, kind: l.zone === 'Programmi' ? 'programma, ' + (l.group || 'Altro') : l.zone })));
+      for (const [n, a] of r) { const j = a == null ? -1 : keep.findIndex((z) => areaName(z) === a); if (a == null || j >= 0) target.set(n, j); }
+      aiUsed = target.size > 0;
+    } catch { /* si usano le regole */ }
+  }
+  const toks = (t) => String(t || '').toLowerCase().split(/[^a-z0-9àèéìòù]+/).filter((w) => w.length >= 3 || /\d/.test(w));
+  const affinity = (l, z, m) => {
+    let sc = 0;
+    if (m.length) {
+      sc += m.filter((x) => x.zone === l.zone).length / m.length;
+      if (l.group && l.group !== 'Altro') sc += 2 * m.filter((x) => x.group === l.group).length / m.length;
+    }
+    const lab = toks(areaName(z)), nm = l.name.toLowerCase();
+    if (z.name === l.zone || areaName(z).toLowerCase() === l.zone.toLowerCase()) sc += 1.5;
+    if (l.group && toks(l.group).some((w) => lab.includes(w))) sc += 1;
+    if (lab.some((w) => nm.includes(w))) sc += 1;
+    return sc;
+  };
+  for (const l of loose) {
+    if (target.has(l.name)) continue;
+    let best = -1, bs = 0.99;
+    keep.forEach((z, j) => { const sc = affinity(l, z, members[j]); if (sc > bs) { bs = sc; best = j; } });
+    target.set(l.name, best);
+  }
+
+  // dentro le aree: celle libere dopo le icone che ci sono gia'; se non bastano l'area si allunga verso il basso
+  const moves = [], zones = [], skipped = [];
+  let into = 0;
+  const iw = (icons[0] && icons[0].w) || 60, ih = (icons[0] && icons[0].h) || 60;
+  const cellIn = (c, r, ph) => { const q = g.xy(c, r), cx = q.x + iw / 2, cy = q.y + ih / 2; return cx > ph.x && cx < ph.x + ph.w && cy > ph.y && cy < ph.y + ph.h; };
+  const freeIn = (ph) => { const out = []; for (let r = 0; r < g.rows; r++) for (let c = 0; c < g.cols; c++) if (!used.has(c + ',' + r) && cellIn(c, r, ph)) out.push({ c, r }); return out; };
+  const rest = loose.filter((l) => target.get(l.name) < 0);
+  keep.forEach((z, j) => {
+    const list = loose.filter((l) => target.get(l.name) === j).sort((a, b) => a.key.localeCompare(b.key, 'it'));
+    if (!list.length) return;
+    let free = freeIn(z.phys);
+    while (free.length < list.length) {
+      const to = { ...z.phys, h: z.phys.h + g.cy };
+      if (to.y + to.h > pw.y + pw.height + 4 || keep.some((q, k) => k !== j && overlaps(to, q.phys))) break;
+      const before = free.length; z.phys = to; free = freeIn(to);
+      if (free.length === before) { z.phys = { ...to, h: to.h - g.cy }; free = freeIn(z.phys); break; }   // la riga nuova e' gia' occupata
+    }
+    list.forEach((ic, i) => {
+      const p = free[i];
+      if (!p) { rest.push(ic); return; }   // l'area non si allunga: va in un riquadro nuovo
+      used.add(p.c + ',' + p.r); into++; z.count++;
+      const t = g.xy(p.c, p.r);
+      moves.push({ i: ic.i, name: ic.name, zone: areaName(z), px: t.x, py: t.y, from: toOverlay(ic), to: toOverlay({ x: t.x, y: t.y, w: ic.w, h: ic.h }) });
+    });
+  });
+  // le celle delle aree esistenti non si usano per i riquadri nuovi
+  for (const z of keep) for (let c = 0; c < g.cols; c++) for (let r = 0; r < g.rows; r++) {
+    const p = g.xy(c, r);
+    if (overlaps({ x: p.x, y: p.y, w: g.cx, h: g.cy }, z.phys)) used.add(c + ',' + r);
+  }
+  const groups = new Map();
+  for (const l of rest) { if (!groups.has(l.zone)) groups.set(l.zone, []); groups.get(l.zone).push(l); }
   // le zone con 1-2 icone finiscono in «Altro»: meglio pochi riquadri pieni che tanti minuscoli
   for (const [z, list] of [...groups]) {
     if (z === 'Altro' || z === 'Sistema' || list.length > 2) continue;
@@ -499,7 +644,6 @@ ipcMain.handle('desk:arrange-plan', async (_e, reserved) => {
   const FW = Math.min(6, g.cols), NC = Math.max(1, Math.floor(g.cols / FW));
   const ptr = new Array(NC).fill(0);
   const colX = (fc) => g.cols - (fc + 1) * FW;   // fc 0 = colonna più a destra
-  const moves = [], zones = [], skipped = [];
   const fits = (fc, row, h, k) => {   // riga titolo libera + abbastanza celle libere sotto
     const c0 = colX(fc);
     if (row + 1 + h > g.rows) return null;
@@ -527,14 +671,14 @@ ipcMain.handle('desk:arrange-plan', async (_e, reserved) => {
       moves.push({ i: ic.i, name: ic.name, zone: z.zone, px: t.x, py: t.y,
         from: toOverlay(ic), to: toOverlay({ x: t.x, y: t.y, w: ic.w, h: ic.h }) });
     });
-    const iw = z.items[0].w || 60, title = 46;
-    const tl = g.xy(colX(fc), row + 1);
-    zones.push({ name: z.zone, count: k, phys: { x: tl.x - Math.round((g.cx - iw) / 2), y: tl.y - title, w: FW * g.cx, h: (rmax - row) * g.cy + title - 14 } });
+    const taken = keep.some((q) => q.name === z.zone);   // c'e' gia' un'area con questo nome (piena): la nuova si chiama «… 2»
+    zones.push({ name: taken ? z.zone + ' 2' : z.zone, label: taken ? undefined : labels[z.zone] || undefined, count: k, phys: zoneBox(g, colX(fc), row + 1, FW, rmax - row) });
     ptr[fc] = rmax + 1;
   }
+  zones.unshift(...keep);
   zones.forEach((z) => { z.rect = toOverlay(z.phys); });
   lastPlan = { moves, zones };
-  return { items: moves, zones, skipped };
+  return { items: moves, zones, skipped, kept, into, fresh: zones.length - keep.length, ai: aiUsed };
 });
 
 // sposta icone: {i, name, x, y} in coordinate overlay (angolo dell'icona) oppure {px, py} in pixel fisici
@@ -557,10 +701,12 @@ ipcMain.handle('desk:arrange-done', async () => {
     if (!wrong.length) break;
     await helper.call({ cmd: 'set', items: wrong.map((m) => ({ i: now.get(m.name).i, name: m.name, x: m.px, y: m.py })) });
   }
-  writeSettings({ ...readSettings(), zones: lastPlan.zones.map((z) => ({ name: z.name, count: z.count, phys: z.phys })) });
+  writeSettings({ ...readSettings(), zones: lastPlan.zones.map(zoneRec) });
   return { zones: lastPlan.zones };
 });
 
+const zoneRec = (z) => ({ name: z.name, label: z.label || undefined, manual: z.manual || undefined, count: z.count, phys: z.phys });
+const zonesOut = (zones) => zones.map((q) => ({ ...q, rect: toOverlay(q.phys) }));
 // i riquadri si aggiornano su quello che c'è davvero: conteggio dal vivo, i riquadri vuoti spariscono
 ipcMain.handle('zones:get', async () => {
   const st = readSettings(); let zones = st.zones || [];
@@ -568,10 +714,21 @@ ipcMain.handle('zones:get', async () => {
     const raw = await readIcons();
     if (!raw.error) {
       const pw = physWorkArea();
-      const icons = raw.items.filter((ic) => onPrimary(ic, pw) && !NEVER.some((re) => re.test(ic.name)));
+      // il conteggio dice quante icone si VEDONO nell'area: anche quelle che il robot non sposta mai
+      // (WinRoboDust, Riordinati, esclusioni). NEVER vale per gli spostamenti, non per il numero.
+      const icons = raw.items.filter((ic) => onPrimary(ic, pw) && !/^desktop\.ini$/i.test(ic.name));
+      // aree salvate storte (versioni vecchie, titolo troppo basso, fuori griglia): si raddrizzano, se non finiscono sopra un'altra
+      const g = gridOf(raw, pw);
+      let fixed = false;
+      zones = zones.map((z) => ({ ...z }));
+      zones.forEach((z, j) => {
+        const s = snapZone(g, z.phys);
+        if (sameRect(s, z.phys) || zones.some((q, k) => k !== j && overlaps(s, q.phys))) return;
+        z.phys = s; fixed = true;
+      });
       const inside = (ic, r) => { const cx = ic.x + (ic.w || 60) / 2, cy = ic.y + (ic.h || 60) / 2; return cx > r.x && cx < r.x + r.w && cy > r.y && cy < r.y + r.h; };
-      const live = zones.map((z) => ({ ...z, count: icons.filter((ic) => inside(ic, z.phys)).length })).filter((z) => z.count > 0);
-      if (live.length !== zones.length || live.some((z, j) => z.count !== zones[j].count)) writeSettings({ ...readSettings(), zones: live });
+      const live = zones.map((z) => ({ ...z, count: icons.filter((ic) => inside(ic, z.phys)).length })).filter((z) => z.manual || z.count > 0);
+      if (fixed || live.length !== zones.length || live.some((z, j) => z.count !== zones[j].count)) writeSettings({ ...readSettings(), zones: live });
       zones = live;
     }
   }
@@ -605,6 +762,136 @@ ipcMain.handle('zone:move', async (_e, idx, dx, dy) => {
   writeSettings({ ...readSettings(), zones });
   return { zones: zones.map((q) => ({ ...q, rect: toOverlay(q.phys) })), moved: items.length };
 });
+// TRASCINA E RILASCIA: la finestra trasparente copre il desktop, quindi Windows consegna il rilascio a noi.
+// Qui si mette l'icona nella cella sotto il cursore (se il file non e' sul Desktop, prima ce lo porta).
+ipcMain.handle('desk:drop', async (_e, paths, ox, oy) => {
+  const desk = desktopDir();
+  const wanted = [];
+  for (const src of (paths || []).filter(Boolean)) {
+    try {
+      if (path.dirname(path.resolve(src)).toLowerCase() === path.resolve(desk).toLowerCase()) { wanted.push(path.basename(src)); continue; }
+      if (!fs.existsSync(src)) continue;
+      const ext = path.extname(src), base = path.basename(src, ext);
+      let dest = path.join(desk, base + ext), n = 2;
+      while (fs.existsSync(dest)) dest = path.join(desk, `${base} (${n++})${ext}`);
+      // stesso disco: si sposta (come fa Windows); disco diverso: si copia
+      if (path.parse(src).root.toLowerCase() === path.parse(desk).root.toLowerCase()) fs.renameSync(src, dest);
+      else fs.cpSync(src, dest, { recursive: true });
+      wanted.push(path.basename(dest));
+    } catch (e) { return { error: 'Non riesco a portare «' + path.basename(src) + '» sul Desktop: ' + e.message }; }
+  }
+  if (!wanted.length) return { error: 'Non ho ricevuto file da sistemare.' };
+  const match = (ic, n) => { const a = ic.name.toLowerCase(), b = n.toLowerCase(); return a === b || a === stripExt(b) || stripExt(a) === stripExt(b); };
+  // le icone dei file appena arrivati compaiono dopo un attimo
+  let raw;
+  for (let t = 0; t < 12; t++) {
+    raw = await readIcons();
+    if (!raw.error && wanted.every((n) => raw.items.some((ic) => match(ic, n)))) break;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  if (raw.error) return { error: 'Non riesco a leggere le icone: ' + raw.error };
+  if (raw.autoArrange) return { error: 'Sul desktop è attiva «Disponi automaticamente»: tasto destro sul desktop → Visualizza → toglila, poi riprova.' };
+  const pw = physWorkArea(), g = gridOf(raw, pw);
+  const moving = wanted.map((n) => raw.items.find((ic) => match(ic, n))).filter(Boolean);
+  const used = new Set();
+  for (const ic of raw.items) if (!moving.includes(ic) && onPrimary(ic, pw)) { const c = g.cell(ic.x, ic.y); used.add(c.c + ',' + c.r); }
+  const p = toPhys(ox, oy);
+  const start = g.cell(p.x - g.cx / 2, p.y - g.cy / 2);
+  // rilasciata dentro un'area? allora l'icona va SOLO nelle celle di quell'area (e se e' piena l'area si allunga)
+  const st = readSettings(), zones = st.zones || [];
+  const zi = zones.findIndex((z) => p.x > z.phys.x && p.x < z.phys.x + z.phys.w && p.y > z.phys.y && p.y < z.phys.y + z.phys.h);
+  const zone = zi >= 0 ? zones[zi] : null;
+  const iw = (moving[0] && moving[0].w) || 60, ih = (moving[0] && moving[0].h) || 60;
+  const inZone = (c, r) => { if (!zone) return true; const q = g.xy(c, r), cx = q.x + iw / 2, cy = q.y + ih / 2; return cx > zone.phys.x && cx < zone.phys.x + zone.phys.w && cy > zone.phys.y && cy < zone.phys.y + zone.phys.h; };
+  const free = (c, r) => c >= 0 && r >= 0 && c < g.cols && r < g.rows && !used.has(c + ',' + r) && inZone(c, r);
+  const room = () => { let n = 0; for (let c = 0; c < g.cols; c++) for (let r = 0; r < g.rows; r++) if (free(c, r)) n++; return n; };
+  let grown = 0;
+  while (zone && room() < moving.length) {
+    const to = { ...zone.phys, h: zone.phys.h + g.cy };
+    if (to.y + to.h > pw.y + pw.height + 4 || zones.some((q, j) => j !== zi && overlaps(to, q.phys))) break;
+    const before = room(); zone.phys = to; grown++;
+    if (room() === before) { zone.phys = { ...to, h: to.h - g.cy }; grown--; break; }   // la riga nuova e' occupata da altre icone
+  }
+  if (zone && room() === 0) return { error: `L'area «${zone.label || zone.name}» è piena e non riesco ad allungarla: allargala trascinando un bordo, poi riprova.` };
+  if (grown) writeSettings({ ...readSettings(), zones });
+  const items = [];
+  for (const ic of moving) {
+    let best = null;
+    for (let d = 0; d < Math.max(g.cols, g.rows) && !best; d++)
+      for (let dc = -d; dc <= d && !best; dc++) for (let dr = -d; dr <= d && !best; dr++)
+        if (Math.max(Math.abs(dc), Math.abs(dr)) === d && free(start.c + dc, start.r + dr)) best = { c: start.c + dc, r: start.r + dr };
+    if (!best) break;
+    used.add(best.c + ',' + best.r);
+    const xy = g.xy(best.c, best.r);
+    items.push({ i: ic.i, name: ic.name, x: xy.x, y: xy.y });
+  }
+  if (items.length) { await helper.call({ cmd: 'set', items }); await helper.call({ cmd: 'set', items }); }
+  return { moved: items.length, missing: wanted.length - moving.length, zone: zone ? (zone.label || zone.name) : null, grown };
+});
+// AREE MODIFICABILI: ridimensiona trascinando i bordi, rinomina, crea, elimina (le icone non si spostano)
+ipcMain.handle('zone:resize', async (_e, idx, rect) => {
+  const st = readSettings(), zones = st.zones || [], z = zones[idx];
+  if (!z || !rect) return { error: 'Area non trovata.' };
+  const raw = await readIcons();
+  const pw = physWorkArea(), g = gridOf(raw.error ? { items: [] } : raw, pw);
+  const a = toPhys(rect.x, rect.y), b = toPhys(rect.x + rect.w, rect.y + rect.h);
+  const TITLE = zoneTitle();
+  // a scatti di una cella, partendo dall'origine attuale dell'area
+  let x = z.phys.x + Math.round((a.x - z.phys.x) / g.cx) * g.cx;
+  let right = z.phys.x + z.phys.w + Math.round((b.x - (z.phys.x + z.phys.w)) / g.cx) * g.cx;
+  if (right - x < g.cx) right = x + g.cx;
+  let y = z.phys.y + Math.round((a.y - z.phys.y) / g.cy) * g.cy;
+  const rows = Math.max(1, Math.round((b.y - y - TITLE) / g.cy));
+  let h = rows * g.cy + TITLE, w = right - x;
+  // dentro lo schermo
+  if (x < pw.x - 4) { w -= Math.ceil((pw.x - x) / g.cx) * g.cx; x = pw.x + ((x - pw.x) % g.cx + g.cx) % g.cx; }
+  while (x + w > pw.x + pw.width + 4 && w > g.cx) w -= g.cx;
+  if (y < pw.y - 4) y = pw.y;
+  while (y + h > pw.y + pw.height + 4 && h > g.cy + TITLE) h -= g.cy;
+  const to = snapZone(g, { x: Math.round(x), y: Math.round(y), w: Math.round(Math.max(g.cx, w)), h: Math.round(h) });
+  const clash = zones.find((q, j) => j !== idx && overlaps(to, q.phys));
+  if (clash) return { error: `Si sovrappone all'area «${clash.label || clash.name}».`, zones: zonesOut(zones) };
+  z.phys = to;
+  writeSettings({ ...readSettings(), zones });
+  return { zones: zonesOut(zones) };
+});
+ipcMain.handle('zone:rename', async (_e, idx, label) => {
+  const st = readSettings(), zones = st.zones || [], z = zones[idx];
+  if (!z) return { error: 'Area non trovata.' };
+  const t = String(label || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  const labels = { ...(st.zoneLabels || {}) };
+  if (!t || t === z.name) { delete z.label; if (!z.manual) delete labels[z.name]; }
+  else { z.label = t; if (z.manual) z.name = t; else labels[z.name] = t; }   // le aree automatiche ricordano il nome anche dopo un nuovo riordino
+  writeSettings({ ...readSettings(), zones, zoneLabels: labels });
+  return { zones: zonesOut(zones) };
+});
+ipcMain.handle('zone:add', async () => {
+  const st = readSettings(), zones = st.zones || [];
+  const raw = await readIcons();
+  const pw = physWorkArea(), g = gridOf(raw.error ? { items: [] } : raw, pw);
+  const icons = raw.error ? [] : raw.items.filter((ic) => onPrimary(ic, pw));
+  const W = 3, H = 2;
+  // cerca un posto libero di 3x2 celle, partendo da destra in alto (come i riquadri automatici)
+  for (let c = g.cols - W; c >= 0; c--) for (let r = 0; r + H <= g.rows; r++) {
+    const rect = zoneBox(g, c, r, W, H);
+    if (rect.y < pw.y - 4 || rect.x < pw.x - 4 || rect.x + rect.w > pw.x + pw.width + 4 || rect.y + rect.h > pw.y + pw.height + 4) continue;
+    if (zones.some((q) => overlaps(rect, q.phys))) continue;
+    if (icons.some((ic) => overlaps({ x: ic.x, y: ic.y, w: ic.w || 60, h: ic.h || 60 }, rect))) continue;
+    const base = 'Nuova area'; let name = base, n = 2;
+    while (zones.some((q) => (q.label || q.name) === name)) name = `${base} ${n++}`;
+    zones.push({ name, manual: true, count: 0, phys: rect });
+    writeSettings({ ...readSettings(), zones, showZones: true });
+    return { zones: zonesOut(zones), idx: zones.length - 1 };
+  }
+  return { error: 'Non trovo uno spazio libero sul desktop per una nuova area.' };
+});
+ipcMain.handle('zone:delete', async (_e, idx) => {
+  const st = readSettings(), zones = st.zones || [];
+  if (!zones[idx]) return { error: 'Area non trovata.' };
+  zones.splice(idx, 1);
+  writeSettings({ ...readSettings(), zones });
+  return { zones: zonesOut(zones) };
+});
 ipcMain.handle('layout:has', () => readLayouts().length > 0);
 ipcMain.handle('layout:restore', async () => {
   const snaps = readLayouts();
@@ -617,7 +904,7 @@ ipcMain.handle('layout:restore', async () => {
   await helper.call({ cmd: 'set', items });
   await helper.call({ cmd: 'set', items });
   fs.writeFileSync(LAYOUTS, JSON.stringify(snaps));
-  const s = readSettings(); delete s.zones; writeSettings(s);
+  const s = readSettings(); s.zones = (s.zones || []).filter((z) => z.manual); writeSettings(s);
   return { ok: true, count: items.length };
 });
 
@@ -637,11 +924,18 @@ async function usageMap() {
   }
   return usageCache.map;
 }
+ipcMain.handle('fav:toggle', async (_e, name) => {
+  const st = readSettings(), k = favKey(name);
+  const favs = new Set(st.favorites || []);
+  const on = !favs.has(k); if (on) favs.add(k); else favs.delete(k);
+  writeSettings({ ...st, favorites: [...favs] });
+  return { on, favorites: [...favs] };
+});
 ipcMain.handle('desk:dust', async () => {
   const [items, use] = await Promise.all([ops.scan(desktopDir(), { includeFolders: true, includeLinks: true }), usageMap()]);
-  const now = Date.now(), out = [];
+  const now = Date.now(), out = [], favs = readSettings().favorites || [];
   for (const it of items) {
-    if (NEVER.some((re) => re.test(it.name)) || it.protected === 'dest') continue;
+    if (NEVER.some((re) => re.test(it.name)) || it.protected === 'dest' || favs.includes(favKey(it.name))) continue;
     const keys = [it.name.toLowerCase(), stripExt(it.name).toLowerCase()];
     if (it.linkTarget) keys.push(path.basename(it.linkTarget).toLowerCase());
     let last = it.mtime || 0;

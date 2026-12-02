@@ -59,7 +59,7 @@ async function detect(wanted) {
     .sort((a, b) => a.size - b.size)
     .map((m) => ({ name: m.name, gb: +(m.size / 1e9).toFixed(1) }));
   const model = pickModel(models.map((m) => m.name), wanted);
-  state = { available: !!model, model, models, error: model ? null : 'Nessun modello scaricato in Ollama' };
+  state = { available: !!model, model, models, error: model ? null : 'Nessun modello scaricato in Ollama', tps: state.tps || null };
   return state;
 }
 
@@ -133,6 +133,39 @@ async function groupByTopic(items, onProgress = () => {}) {
   return out;
 }
 
+// RIORDINO RISPETTOSO: l'utente ha gia' le sue aree sul desktop; per ogni icona rimasta fuori
+// l'IA sceglie l'area piu' affine (o nessuna). areas: [{name, members:[nomi]}], items: [{name, kind}]
+// -> Map(nome icona -> nome area | null)
+const AREA_SCHEMA = {
+  type: 'object',
+  properties: { assign: { type: 'array', items: { type: 'object', properties: { file: { type: 'string' }, area: { type: 'string' } }, required: ['file', 'area'] } } },
+  required: ['assign'],
+};
+async function pickAreas(areas, items) {
+  const out = new Map();
+  const names = new Set(areas.map((a) => a.name));
+  const sys = `Sei il cervello di un robottino che riordina il desktop di Windows.
+L'utente ha gia' diviso le icone in AREE (riquadri con un nome); dentro ogni area vedi le icone che ci ha messo.
+Ti do le icone rimaste FUORI dalle aree. Per ognuna scegli l'area piu' adatta, guardando il nome dell'area
+e soprattutto che cosa l'utente ci ha gia' messo dentro (es. un programma CAD va dove ci sono gli altri programmi CAD).
+Se nessuna area c'entra davvero, rispondi "NESSUNA". Usa ESATTAMENTE i nomi dei file e delle aree ricevuti.`;
+  const ctx = areas.map((a) => `AREA «${a.name}»: ${a.members.slice(0, 25).join(', ') || '(vuota)'}`).join('\n');
+  for (let i = 0; i < items.length; i += 40) {
+    const batch = items.slice(i, i + 40), valid = new Set(batch.map((b) => b.name));
+    const list = batch.map((b) => `${b.name} [${b.kind}]`).join('\n');
+    try {
+      const txt = await chat([{ role: 'system', content: sys }, { role: 'user', content: `${ctx}\n\nICONE FUORI DALLE AREE:\n${list}` }], AREA_SCHEMA, { timeoutMs: 60000 });
+      for (const a of JSON.parse(txt).assign || []) {
+        if (!valid.has(a.file) || out.has(a.file)) continue;
+        const area = String(a.area || '').trim();
+        if (names.has(area)) out.set(a.file, area);
+        else if (/^nessuna$/i.test(area)) out.set(a.file, null);
+      }
+    } catch { /* il lotto resta alle regole */ }
+  }
+  return out;
+}
+
 // una battuta del robot alla fine, in italiano
 async function quip(stats) {
   try {
@@ -177,4 +210,4 @@ async function comments(list) {
   return out;
 }
 
-module.exports = { detect, groupByTopic, quip, comments, APP_GROUPS, getState: () => state };
+module.exports = { detect, groupByTopic, pickAreas, quip, comments, APP_GROUPS, getState: () => state };

@@ -1,11 +1,13 @@
 'use strict';
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const call = (ch) => (...a) => ipcRenderer.invoke(ch, ...a);
 contextBridge.exposeInMainWorld('robo', {
   // true = il mouse e' sopra il robot/base/pannello: la finestra deve ricevere i clic
   setInteractive: (on) => ipcRenderer.send('mouse', !!on),
   onCmd: (fn) => ipcRenderer.on('cmd', (_e, c) => fn(c)),
+  // posizione del cursore (coordinate della finestra) letta dal processo principale
+  onCursor: (fn) => ipcRenderer.on('cursor', (_e, x, y) => fn(x, y)),
   getSettings: call('settings:get'),
   setSettings: call('settings:set'),
   deskScan: call('desk:scan'),
@@ -26,9 +28,19 @@ contextBridge.exposeInMainWorld('robo', {
   arrangeDone: call('desk:arrange-done'),
   zonesGet: call('zones:get'),
   zoneMove: call('zone:move'),
+  zoneResize: call('zone:resize'),
+  zoneRename: call('zone:rename'),
+  zoneAdd: call('zone:add'),
+  zoneDelete: call('zone:delete'),
+  showMenu: () => ipcRenderer.send('menu:popup'),
+  keyboard: (on) => ipcRenderer.send('keyboard', !!on),
+  aiTps: call('ai:tps'),
   photosOpen: call('photos:openWindow'),
   layoutRestore: call('layout:restore'),
   layoutHas: call('layout:has'),
   deskFg: call('desk:fg'),
   deskDust: call('desk:dust'),
+  deskDrop: call('desk:drop'),
+  favToggle: call('fav:toggle'),
+  pathForFile: (f) => { try { return webUtils.getPathForFile(f); } catch { return ''; } },
 });

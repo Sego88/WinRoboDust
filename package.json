@@ -1,7 +1,7 @@
 {
   "name": "winrobodust",
   "productName": "WinRoboDust",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Un robottino che riordina il Desktop e i Download su Windows, con IA locale (Ollama) che funziona offline. Basato su RoboDust di Muhammad Raufan Yusup (MIT).",
   "author": "WinRoboDust (basato su RoboDust di Muhammad Raufan Yusup, MIT)",
   "main": "main.js",
@@ -9,6 +9,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node test.js",
+    "predist": "powershell -NoProfile -ExecutionPolicy Bypass -File desktop-icons.ps1 -Build",
     "dist": "electron-builder --win"
   },
   "devDependencies": {
@@ -33,13 +34,15 @@
       "photo-ai.js",
       "photos.js",
       "desktop-icons.ps1",
+      "DeskIcons-*.dll",
       "ui/**",
       "LICENSE",
       "README.md",
       "package.json"
     ],
     "asarUnpack": [
-      "desktop-icons.ps1"
+      "desktop-icons.ps1",
+      "DeskIcons-*.dll"
     ],
     "win": {
       "target": [
