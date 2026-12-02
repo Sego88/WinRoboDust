@@ -29,7 +29,15 @@ function findOllamaExe() {
 
 async function startServer() {
   try {
-    const p = spawn(findOllamaExe(), ['serve'], { detached: true, stdio: 'ignore', windowsHide: true });
+    // Meglio il lanciatore ufficiale («ollama app.exe»): avvia il server nascosto. Lanciando
+    // «ollama serve» staccato e senza console, i suoi processi figli (ricerca della scheda video)
+    // aprivano ciascuno una finestra di terminale all'avvio del PC.
+    const exe = findOllamaExe();
+    const tray = path.join(path.dirname(exe), 'ollama app.exe');
+    const p = fs.existsSync(tray)
+      ? spawn(tray, [], { detached: true, stdio: 'ignore', windowsHide: true })
+      // senza lanciatore: console nascosta che i figli ereditano (niente finestre; si chiude con WinRoboDust)
+      : spawn(exe, ['serve'], { stdio: 'ignore', windowsHide: true });
     p.on('error', () => {});
     p.unref();
   } catch { return false; }
@@ -63,28 +71,50 @@ async function detect(wanted) {
   return state;
 }
 
+// La risposta arriva a pezzi (stream) mentre il modello scrive: cosi' i tok/s si aggiornano dal vivo
+// (ogni pezzo e' circa un token) e alla fine si usa il conto esatto di Ollama.
+async function streamChat(body, signal) {
+  const r = await fetch(`${HOST}/api/chat`, { method: 'POST', signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, stream: true }) });
+  if (!r.ok) { const e = new Error((await r.text()).slice(0, 200)); e.status = r.status; throw e; }
+  const dec = new TextDecoder();
+  let buf = '', out = '', n = 0, t1 = 0;
+  const line = (l) => {
+    if (!l.trim()) return;
+    let j; try { j = JSON.parse(l); } catch { return; }
+    if (j.error) throw new Error(String(j.error).slice(0, 200));
+    const piece = j.message?.content || '';
+    if (piece) {
+      out += piece; n++;
+      if (!t1) t1 = Date.now();
+      const s = (Date.now() - t1) / 1000;
+      if (n > 3 && s > 0.5) state.tps = Math.round(n / s);
+    }
+    if (j.done && j.eval_count && j.eval_duration) state.tps = Math.round(j.eval_count / (j.eval_duration / 1e9));
+  };
+  for await (const chunk of r.body) {
+    buf += dec.decode(chunk, { stream: true });
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) { line(buf.slice(0, i)); buf = buf.slice(i + 1); }
+  }
+  line(buf);
+  return out;
+}
+
 async function chat(messages, format, { timeoutMs = 180000, temperature = 0.2 } = {}) {
   if (!state.available) throw new Error('IA locale non disponibile');
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
+  const body = { model: state.model, think: false, keep_alive: '5m', format, options: { temperature }, messages };
   try {
-    const r = await fetch(`${HOST}/api/chat`, {
-      method: 'POST', signal: ctl.signal, headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: state.model, stream: false, think: false, keep_alive: '5m', format, options: { temperature }, messages }),
-    });
-    if (!r.ok) {
+    let text;
+    try { text = await streamChat(body, ctl.signal); }
+    catch (e) {
       // alcuni modelli non accettano "think": riprova senza
-      const body = await r.text();
-      if (/think/i.test(body)) {
-        const r2 = await fetch(`${HOST}/api/chat`, { method: 'POST', signal: ctl.signal, headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ model: state.model, stream: false, keep_alive: '5m', format, options: { temperature }, messages }) });
-        return (await r2.json()).message?.content || '';
-      }
-      throw new Error(body.slice(0, 200));
+      if (!/think/i.test(e.message)) throw e;
+      const { think, ...rest } = body;
+      text = await streamChat(rest, ctl.signal);
     }
-    const j = await r.json();
-    if (j.eval_count && j.eval_duration) state.tps = Math.round(j.eval_count / (j.eval_duration / 1e9));
-    return (j.message?.content || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+    return text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
   } finally { clearTimeout(t); }
 }
 

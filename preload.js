@@ -33,6 +33,7 @@ contextBridge.exposeInMainWorld('robo', {
   zoneAdd: call('zone:add'),
   zoneDelete: call('zone:delete'),
   showMenu: () => ipcRenderer.send('menu:popup'),
+  modelMenu: (x, y) => ipcRenderer.send('ai:modelMenu', x, y),
   keyboard: (on) => ipcRenderer.send('keyboard', !!on),
   aiTps: call('ai:tps'),
   photosOpen: call('photos:openWindow'),

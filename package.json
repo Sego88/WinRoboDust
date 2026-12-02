@@ -1,7 +1,7 @@
 {
   "name": "winrobodust",
   "productName": "WinRoboDust",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Un robottino che riordina il Desktop e i Download su Windows, con IA locale (Ollama) che funziona offline. Basato su RoboDust di Muhammad Raufan Yusup (MIT).",
   "author": "WinRoboDust (basato su RoboDust di Muhammad Raufan Yusup, MIT)",
   "main": "main.js",
@@ -24,6 +24,7 @@
     },
     "files": [
       "main.js",
+      "diag.js",
       "preload.js",
       "photos-preload.js",
       "deskhelper.js",

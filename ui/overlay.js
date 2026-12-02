@@ -19,13 +19,29 @@ const robotEl = $('robot'), dockEl = $('dock'), bubble = $('bubble'), panel = $(
 // ---------- clic: la finestra riceve il mouse solo sopra robot / base / pannello ----------
 let interactive = false;
 let dragging = false;
+let lastXY = [-1, -1];
 function hoverAt(x, y) {
+  lastXY = [x, y];
   if (dragging) return;   // mentre trascini la base la finestra resta "cliccabile"
   const on = x >= 0 && !!(document.elementFromPoint(x, y) || document.body).closest('.hit');
   if (on !== interactive) { interactive = on; api.setInteractive(on); }
 }
+// dopo che qualcosa ha forzato «non cliccabile», ricontrolla subito cosa c'è sotto il cursore
+function recheckHover() { setTimeout(() => hoverAt(lastXY[0], lastXY[1]), 30); }
 window.addEventListener('mousemove', (e) => hoverAt(e.clientX, e.clientY));
 api.onCursor(hoverAt);   // arriva anche quando la finestra non riceve il mouse
+// Su alcuni PC Windows smette di consegnare la PRESSIONE del tasto alla finestra (arriva solo il
+// rilascio) finché non si apre un menu: per questo serviva «tasto destro e poi sinistro».
+// Se arriva un rilascio senza la sua pressione sopra robot/base/pannello, il clic lo facciamo noi.
+const pressed = new Set();
+document.addEventListener('pointerdown', (e) => pressed.add(e.button), true);
+document.addEventListener('pointerup', (e) => {
+  if (pressed.delete(e.button)) return;          // clic normale: ci pensa il browser
+  const t = document.elementFromPoint(e.clientX, e.clientY);
+  if (!t || !t.closest('.hit')) return;
+  if (e.button === 0) t.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window, clientX: e.clientX, clientY: e.clientY, button: 0 }));
+  else if (e.button === 2) api.showMenu();
+}, true);
 document.addEventListener('mouseleave', () => { if (interactive) { interactive = false; api.setInteractive(false); } });
 
 // ---------- posizioni ----------
@@ -182,17 +198,19 @@ async function aiInit() {
     state.ai = s.available ? s : null;
     pill.textContent = s.available ? `${s.model} · locale` : 'IA spenta · battute di scorta';
     pill.classList.toggle('on', !!s.available);
-    pill.title = s.available ? 'Il modello gira sul tuo PC (Ollama): legge solo i nomi dei file' : (s.error || '');
+    pill.title = s.available ? 'Il modello gira sul tuo PC (Ollama): legge solo i nomi dei file. Clicca per scegliere un altro modello' : (s.error || 'Clicca per scegliere un modello');
   } catch { pill.textContent = 'IA spenta'; }
   updateTps();
 }
+// clic sulla pillola del modello: tendina per scegliere un altro modello installato
+$('aiPill').onclick = (e) => { e.stopPropagation(); const r = $('aiPill').getBoundingClientRect(); api.modelMenu(r.left, r.bottom + 4); };
 async function updateTps() {
   let t = null;
   try { t = await api.aiTps(); } catch {}
   if (!t && state.aiMeta && state.aiMeta.tps) t = state.aiMeta.tps;
   $('statTps').textContent = t ? String(t) : (state.ai ? '—' : 'off');
 }
-setInterval(() => { if (!panel.classList.contains('hidden')) updateTps(); }, 3000);
+setInterval(() => { if (!panel.classList.contains('hidden')) updateTps(); }, 1000);   // dal vivo mentre l'IA scrive
 async function aiComments(items) {
   if (!state.ai) return null;
   try { return await api.aiComments(items.map((i) => ({ name: i.name, target: i.target || '' }))); } catch { return null; } finally { updateTps(); }
@@ -202,11 +220,11 @@ async function aiComments(items) {
 function openPanel(viewName) {
   state.panelView = viewName || 'home';
   panel.classList.remove('hidden');
-  placePanel(); renderMap(); updateMeters(); updateTps();
+  placePanel(); refreshIcons().then(renderMap); updateMeters(); updateTps();
   if (state.panelView === 'home') renderHome();
   requestAnimationFrame(placePanel);   // ora che conosco l'altezza vera
 }
-function closePanel() { panel.classList.add('hidden'); interactive = false; api.setInteractive(false); }
+function closePanel() { panel.classList.add('hidden'); interactive = false; api.setInteractive(false); recheckHover(); }
 $('closePanel').onclick = closePanel;
 
 // ---------- trasparenza del vetro ----------
@@ -587,8 +605,16 @@ api.onCmd((c) => {
   else if (c === 'compact') api.getSettings().then((s) => setCompact(!!s.panelCompact, false));
   else if (c === 'panelReset') { state.panelPos = null; placePanel(); if (panel.classList.contains('hidden')) openPanel('home'); }
   else if (c === 'zoneNew') addZone();
+  else if (c === 'aiChanged') aiInit().then(() => say(state.ai ? `Ok, ora uso ${state.ai.model} 🧠` : 'Non riesco a usare quel modello 😕', '', 3000));
+  else if (c === 'robot') api.getSettings().then((s) => setRobotHidden(!!s.robotHidden));
   else if (c === 'zones') api.getSettings().then((s) => { state.showZones = s.showZones !== false; renderZones(); renderDust(); });
 });
+
+// «Nascondi il robot»: spariscono robot, base, fumetto e pannello; le aree restano
+function setRobotHidden(on) {
+  document.body.classList.toggle('robot-off', on);
+  if (on && interactive) { interactive = false; api.setInteractive(false); }
+}
 
 // battutine ogni tanto, se il robot non sta lavorando
 setInterval(() => { if (!state.busy && bubble.classList.contains('hidden') && panel.classList.contains('hidden') && Math.random() < .35) { setMood(null); say(pick(IDLE), '', 3500); setTimeout(() => !state.busy && setMood('sleep'), 3800); } }, 4 * 60 * 1000);
@@ -731,6 +757,11 @@ function renderZones() {
     d.style.left = z.rect.x + 'px'; d.style.top = z.rect.y + 'px';
     d.style.width = z.rect.w + 'px'; d.style.height = z.rect.h + 'px';
     if (z.manual) d.classList.add('manual');
+    // area attaccata sotto un'altra: la fascia del titolo cade sui nomi delle icone di sopra,
+    // quindi il titolo diventa un'etichetta compatta sulla linea di separazione
+    const r = z.rect;
+    if (state.zones.some((o, j) => j !== i && o.rect && o.rect.x < r.x + r.w && o.rect.x + o.rect.w > r.x
+        && o.rect.y < r.y && o.rect.y + o.rect.h > r.y)) d.classList.add('stacked');
     const t = el('div', 'zone-tag hit', z.label || z.name); t.append(el('small', '', String(z.count)));
     t.title = 'Trascina per spostare · doppio clic per rinominare';
     t.addEventListener('pointerdown', (e) => zoneDragStart(e, i, d, t));
@@ -855,7 +886,8 @@ async function addZone() {
 async function refreshZones() {
   if (zedit || zresize || zdrag) return;
   try { state.zones = await api.zonesGet(); } catch { state.zones = []; }
-  renderZones(); renderMap();
+  await refreshIcons();   // anche i puntini della mappa devono seguire le icone spostate
+  renderZones(); renderMap(); renderDust();
 }
 function renderDust() {
   const L = $('dust'); L.replaceChildren();
@@ -885,6 +917,7 @@ setInterval(async () => {
   document.body.classList.toggle('away', !fg);
   if (fg && ++tick % 4 === 0 && state.dust.length && state.showZones) { await refreshIcons(); renderDust(); }
   if (fg && tick % 8 === 0 && state.zones.length) refreshZones();
+  else if (fg && tick % 2 === 0 && mapOn()) { await refreshIcons(); renderMap(); }   // mappa aperta: posizioni ogni 3 s
 }, 1500);
 
 // ⭐ preferito: resta sempre sul desktop (niente polvere, il robot non lo porta in base)
@@ -1004,7 +1037,7 @@ setInterval(() => {
 (async function boot() {
   try {
     const s = await api.getSettings(); state.dockPos = s.dockPos || null; state.showZones = s.showZones !== false;
-    state.panelPos = s.panelPos || null; applyOpacity(s.opacity ?? 0.72); setCompact(!!s.panelCompact, false);
+    state.panelPos = s.panelPos || null; setRobotHidden(!!s.robotHidden); applyOpacity(s.opacity ?? 0.72); setCompact(!!s.panelCompact, false);
   } catch {}
   layout();
   const p = parkPoint(); state.x = p.x; state.y = p.y; drawRobot();

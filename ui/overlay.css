@@ -79,6 +79,7 @@ body { font: 13px/1.35 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-ser
 #zones, #dust { position: absolute; inset: 0; pointer-events: none; z-index: 5; transition: opacity .35s; }
 #dust { z-index: 6; }
 body.away #zones, body.away #dust { opacity: 0; }
+body.robot-off #robot, body.robot-off #dock, body.robot-off #bubble, body.robot-off #panel, body.robot-off #fx, body.robot-off #demoLayer { display: none !important; }
 .zone {   /* aree del desktop: SEMPRE trasparenti (solo bordo e titolo), così le icone si vedono al meglio.
              lo slider VETRO (--alpha) vale solo per le finestre di WinRoboDust, non qui */
   position: absolute; border-radius: 14px; border: 1px solid rgba(255, 255, 255, .28);
@@ -99,6 +100,17 @@ body.away #zones, body.away #dust { opacity: 0; }
 .zone.dragging .zone-tag { cursor: grabbing; }
 .zone.saving { opacity: .6; }
 .zone-tag small { font-weight: 400; opacity: .55; margin-left: 6px; font-size: 11px; }
+/* area attaccata sotto un'altra: niente bordo superiore e titolo come etichetta scura nello spazio
+   libero tra i nomi delle icone dell'area di sopra e le icone di questa (ultimi ~15 px della fascia) */
+.zone.stacked { border-top-color: transparent; border-top-left-radius: 0; border-top-right-radius: 0; }
+.zone.stacked::before { display: none; }
+.zone.stacked .zone-tag { top: 21px; left: 50%; right: auto; transform: translateX(-50%); max-width: calc(100% - 20px);
+  font: 600 11px/14px "Segoe UI", sans-serif; padding: 0 10px; border-radius: 8px;
+  background: rgba(16, 18, 24, .88); border: 1px solid hsla(var(--h), 70%, 65%, .55); box-shadow: 0 1px 4px rgba(0, 0, 0, .5); }
+.zone.stacked .zone-tag.hit { margin: 0; padding-top: 0; height: 15px; }
+.zone.stacked .zone-tag.hit:hover { background: rgba(40, 44, 56, .95); }
+.zone.stacked .zone-tag small { font-size: 10px; }
+.zone.stacked .zone-x { position: static; display: inline-block; height: 13px; min-width: 13px; line-height: 13px; padding: 0 4px; margin-left: 6px; font-size: 9px; vertical-align: 0; }
 .dustspot {
   position: absolute; border-radius: 10px;
   background:

@@ -1,6 +1,7 @@
 'use strict';
 // WinRoboDust — il robot vive in OVERLAY sul desktop vero: niente finestre.
 // Si vedono solo la base di ricarica e il robottino; il resto dello schermo e' "trasparente ai clic".
+require('./diag');   // registro dell'avvio, solo se acceso a mano (vedi diag.js)
 const { app, BrowserWindow, ipcMain, shell, nativeTheme, screen, Tray, Menu, nativeImage, dialog } = require('electron');
 const photos = require('./photos');
 const photoAI = require('./photo-ai');
@@ -49,25 +50,29 @@ function createOverlay() {
     title: 'WinRoboDust',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
   });
-  win.setIgnoreMouseEvents(true, { forward: true });
+  // NB: il «mouse passante» si imposta SOLO dopo che la finestra e' visibile (vedi ready-to-show).
+  // Se lo si chiama prima, con Electron 45 Windows disegna tutta la finestra grigia e opaca
+  // sopra il desktop, e i clic sulla base non arrivano finche' non si apre un menu.
   // Con la finestra NON in primo piano, Windows non inoltra i movimenti del mouse alla pagina
   // (forward:true non basta): leggiamo il cursore qui e lo passiamo all'overlay, che decide se
   // rendersi cliccabile. Dove un'altra app copre il robot, i clic vanno comunque a quell'app.
-  let lastCur = '';
+  let lastCur = '', curSame = 0;
   const curTimer = setInterval(() => {
     if (!win || win.isDestroyed()) return clearInterval(curTimer);
     if (!win.isVisible()) return;
     const p = screen.getCursorScreenPoint(), b = win.getBounds();
     const x = p.x - b.x, y = p.y - b.y, k = x + ',' + y;
-    if (k === lastCur) return;
-    lastCur = k;
+    // anche a cursore fermo lo rimandiamo ogni ~0,5 s: se la pagina ha perso lo stato «cliccabile»
+    // (chiusura del pannello, mouseleave arrivato tardi...) si rimette a posto da sola
+    if (k === lastCur && ++curSame < 10) return;
+    lastCur = k; curSame = 0;
     if (x >= 0 && y >= 0 && x < b.width && y < b.height) win.webContents.send('cursor', x, y);
     else win.webContents.send('cursor', -1, -1);
   }, 50);
   // «Mostra desktop» (Win+D) non deve far sparire il robot: se Windows riduce a icona l'overlay, torna subito
   win.on('minimize', () => setTimeout(() => { if (win && !win.isDestroyed()) { win.restore(); win.showInactive(); } }, 80));
   win.loadFile(path.join(__dirname, 'ui', 'overlay.html'));
-  win.once('ready-to-show', () => { win.showInactive(); console.log('[overlay] visibile', JSON.stringify(win.getBounds())); });
+  win.once('ready-to-show', () => { win.showInactive(); win.setIgnoreMouseEvents(true, { forward: true }); ignoring = true; console.log('[overlay] visibile', JSON.stringify(win.getBounds())); });
   win.webContents.on('console-message', (e) => { if (e.level === 'warning' || e.level === 'error') console.log(`[overlay ${e.level}] ${e.message} (${path.basename(e.sourceId || '')}:${e.lineNumber})`); });
   // solo per prove: ROBODUST_SNAP=percorso.png salva un'immagine dell'overlay (e, con ROBODUST_JS, esegue prima quel codice)
   if (process.env.ROBODUST_SNAP) win.webContents.once('did-finish-load', () => setTimeout(async () => {
@@ -120,7 +125,8 @@ function menuTemplate() {
     { label: 'Riporta il pannello accanto alla base', click: () => { const s = readSettings(); delete s.panelPos; writeSettings(s); send('panelReset'); } },
     { type: 'separator' },
     { label: 'Avvia all\'avvio di Windows', type: 'checkbox', checked: startsWithWindows(), click: (m) => { setStartWithWindows(m.checked); refreshTray(); } },
-    { label: 'Nascondi il robot', type: 'checkbox', checked: !!(win && !win.isDestroyed() && !win.isVisible()), click: (m) => { m.checked ? win.hide() : win.showInactive(); refreshTray(); } },
+    // nasconde solo robot, base e pannello: le aree sul desktop restano sempre visibili
+    { label: 'Nascondi il robot', type: 'checkbox', checked: !!st.robotHidden, click: (m) => { writeSettings({ ...readSettings(), robotHidden: m.checked }); send('robot'); refreshTray(); } },
     { label: 'Apri la cartella della base', click: () => { fs.mkdirSync(DOCK, { recursive: true }); shell.openPath(DOCK); } },
     { type: 'separator' },
     { label: 'Esci', click: () => app.quit() },
@@ -269,7 +275,7 @@ function openSetup() {
   }, 12000));
 }
 const setupSend = (p) => { if (setupWin && !setupWin.isDestroyed()) setupWin.webContents.send('setup:progress', p); };
-const useModel = (m) => { writeSettings({ ...readSettings(), model: m, aiSetupDone: true }); ai = null; llm.detect(m).catch(() => {}); };
+const useModel = (m) => { writeSettings({ ...readSettings(), model: m, aiSetupDone: true }); ai = null; llm.detect(m).then(() => send('aiChanged')).catch(() => {}); };
 ipcMain.handle('setup:check', () => aiSetup.check());
 ipcMain.handle('setup:use', (_e, m) => { useModel(m); return true; });
 ipcMain.handle('setup:skip', () => { writeSettings({ ...readSettings(), aiSetupDone: true }); return true; });
@@ -292,7 +298,7 @@ ipcMain.handle('setup:install', async (_e, model, needOllama) => {
 });
 
 if (!app.requestSingleInstanceLock()) app.quit();
-app.on('second-instance', (_e, argv) => { if (argv.includes('--setup')) return openSetup(); if (win) { win.showInactive(); send('panel'); } });
+app.on('second-instance', (_e, argv) => { if (argv.includes('--setup')) return openSetup(); if (win) { win.showInactive(); const s = readSettings(); if (s.robotHidden) { writeSettings({ ...s, robotHidden: false }); send('robot'); refreshTray(); } send('panel'); } });
 
 app.whenReady().then(() => {
   nativeTheme.themeSource = 'dark';
@@ -353,11 +359,24 @@ const GUESS = [
 const guessGroup = (n) => (GUESS.find(([, re]) => re.test(n)) || ['Altro'])[0];
 
 // ---------- IPC ----------
-const setIgnore = (ignore) => { if (win && !win.isDestroyed()) win.setIgnoreMouseEvents(ignore, { forward: true }); };
+let ignoring = null;   // stato attuale del «mouse passante», per non ripetere chiamate inutili
+const setIgnore = (ignore) => { if (win && !win.isDestroyed() && ignore !== ignoring) { ignoring = ignore; win.setIgnoreMouseEvents(ignore, { forward: true }); } };
 ipcMain.on('mouse', (_e, interactive) => setIgnore(!interactive));
 ipcMain.handle('settings:get', () => readSettings());
 ipcMain.handle('settings:set', (_e, s) => { writeSettings({ ...readSettings(), ...s }); refreshTray(); return true; });
 // tasto destro su robot o base: lo stesso menu dell'icona vicino all'orologio
+// clic sulla pillola verde del modello: menu a tendina con i modelli installati in Ollama
+ipcMain.on('ai:modelMenu', async (_e, x, y) => {
+  if (!win || win.isDestroyed()) return;
+  const st = await llm.detect(readSettings().model).catch(() => llm.getState());
+  const items = (st.models || []).map((m) => ({
+    label: `${m.name}  (${m.gb} GB)`, type: 'radio', checked: m.name === st.model,
+    click: async () => { if (m.name === st.model) return; writeSettings({ ...readSettings(), model: m.name }); ai = null; await llm.detect(m.name).catch(() => {}); send('aiChanged'); },
+  }));
+  if (!items.length) items.push({ label: st.error || 'Nessun modello installato', enabled: false });
+  items.push({ type: 'separator' }, { label: '🧠 Configura IA…', click: () => openSetup() });
+  Menu.buildFromTemplate(items).popup({ window: win, x: Math.round(x), y: Math.round(y) });
+});
 ipcMain.on('menu:popup', () => { if (win && !win.isDestroyed()) Menu.buildFromTemplate(menuTemplate()).popup({ window: win }); });
 // la finestra di solito non prende la tastiera (non ruba il fuoco): solo mentre rinomini un'area
 ipcMain.on('keyboard', (_e, on) => {
@@ -556,7 +575,7 @@ ipcMain.handle('desk:arrange-plan', async (_e, reserved) => {
   const keep = (stNow.zones || []).map((z) => ({ ...z, phys: snapZone(g, z.phys) }));
   const centerIn = (ic, r) => { const cx = ic.x + (ic.w || 60) / 2, cy = ic.y + (ic.h || 60) / 2; return cx > r.x && cx < r.x + r.w && cy > r.y && cy < r.y + r.h; };
   const zoneOf = await zoneMap();
-  const inAny = (ic) => keep.some((z) => centerIn(ic, z.phys));
+  const inAny = (ic) => keep.some((z) => centerIn(ic, zoneBody(z.phys)));
   const loose = [];
   for (const ic of icons) {
     const z = zoneOf(ic.name);
@@ -564,7 +583,7 @@ ipcMain.handle('desk:arrange-plan', async (_e, reserved) => {
     loose.push({ ...ic, zone: z.zone, group: z.group, key: z.key });
   }
   const kept = icons.filter((ic) => inAny(ic) && !NEVER.some((re) => re.test(ic.name))).length;
-  const members = keep.map((z) => icons.filter((ic) => centerIn(ic, z.phys) && !NEVER.some((re) => re.test(ic.name))).map((ic) => ({ name: ic.name, ...zoneOf(ic.name) })));
+  const members = keep.map((z) => icons.filter((ic) => centerIn(ic, zoneBody(z.phys)) && !NEVER.some((re) => re.test(ic.name))).map((ic) => ({ name: ic.name, ...zoneOf(ic.name) })));
   keep.forEach((z, j) => { z.count = members[j].length; });
   const areaName = (z) => z.label || labels[z.name] || z.name;
 
@@ -603,7 +622,7 @@ ipcMain.handle('desk:arrange-plan', async (_e, reserved) => {
   const moves = [], zones = [], skipped = [];
   let into = 0;
   const iw = (icons[0] && icons[0].w) || 60, ih = (icons[0] && icons[0].h) || 60;
-  const cellIn = (c, r, ph) => { const q = g.xy(c, r), cx = q.x + iw / 2, cy = q.y + ih / 2; return cx > ph.x && cx < ph.x + ph.w && cy > ph.y && cy < ph.y + ph.h; };
+  const cellIn = (c, r, ph) => { ph = zoneBody(ph); const q = g.xy(c, r), cx = q.x + iw / 2, cy = q.y + ih / 2; return cx > ph.x && cx < ph.x + ph.w && cy > ph.y && cy < ph.y + ph.h; };
   const freeIn = (ph) => { const out = []; for (let r = 0; r < g.rows; r++) for (let c = 0; c < g.cols; c++) if (!used.has(c + ',' + r) && cellIn(c, r, ph)) out.push({ c, r }); return out; };
   const rest = loose.filter((l) => target.get(l.name) < 0);
   keep.forEach((z, j) => {
@@ -612,7 +631,7 @@ ipcMain.handle('desk:arrange-plan', async (_e, reserved) => {
     let free = freeIn(z.phys);
     while (free.length < list.length) {
       const to = { ...z.phys, h: z.phys.h + g.cy };
-      if (to.y + to.h > pw.y + pw.height + 4 || keep.some((q, k) => k !== j && overlaps(to, q.phys))) break;
+      if (to.y + to.h > pw.y + pw.height + 4 || keep.some((q, k) => k !== j && zonesClash(to, q.phys))) break;
       const before = free.length; z.phys = to; free = freeIn(to);
       if (free.length === before) { z.phys = { ...to, h: to.h - g.cy }; free = freeIn(z.phys); break; }   // la riga nuova e' gia' occupata
     }
@@ -627,7 +646,7 @@ ipcMain.handle('desk:arrange-plan', async (_e, reserved) => {
   // le celle delle aree esistenti non si usano per i riquadri nuovi
   for (const z of keep) for (let c = 0; c < g.cols; c++) for (let r = 0; r < g.rows; r++) {
     const p = g.xy(c, r);
-    if (overlaps({ x: p.x, y: p.y, w: g.cx, h: g.cy }, z.phys)) used.add(c + ',' + r);
+    if (overlaps({ x: p.x, y: p.y, w: g.cx, h: g.cy }, zoneBody(z.phys))) used.add(c + ',' + r);
   }
   const groups = new Map();
   for (const l of rest) { if (!groups.has(l.zone)) groups.set(l.zone, []); groups.get(l.zone).push(l); }
@@ -723,11 +742,11 @@ ipcMain.handle('zones:get', async () => {
       zones = zones.map((z) => ({ ...z }));
       zones.forEach((z, j) => {
         const s = snapZone(g, z.phys);
-        if (sameRect(s, z.phys) || zones.some((q, k) => k !== j && overlaps(s, q.phys))) return;
+        if (sameRect(s, z.phys) || zones.some((q, k) => k !== j && zonesClash(s, q.phys))) return;
         z.phys = s; fixed = true;
       });
       const inside = (ic, r) => { const cx = ic.x + (ic.w || 60) / 2, cy = ic.y + (ic.h || 60) / 2; return cx > r.x && cx < r.x + r.w && cy > r.y && cy < r.y + r.h; };
-      const live = zones.map((z) => ({ ...z, count: icons.filter((ic) => inside(ic, z.phys)).length })).filter((z) => z.manual || z.count > 0);
+      const live = zones.map((z) => ({ ...z, count: icons.filter((ic) => inside(ic, zoneBody(z.phys))).length })).filter((z) => z.manual || z.count > 0);
       if (fixed || live.length !== zones.length || live.some((z, j) => z.count !== zones[j].count)) writeSettings({ ...readSettings(), zones: live });
       zones = live;
     }
@@ -736,6 +755,10 @@ ipcMain.handle('zones:get', async () => {
 });
 // RIQUADRI SPOSTABILI: trascini un riquadro per il titolo e le sue icone lo seguono (a scatti di una cella)
 const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+// due aree si scontrano solo se si toccano le parti con le icone: la fascia del titolo puo' stare
+// sopra il fondo dell'area di sopra, cosi' le aree si possono mettere attaccate (anche una sotto l'altra)
+const zoneBody = (z) => { const T = zoneTitle(); return { x: z.x, y: z.y + T, w: z.w, h: Math.max(1, z.h - T) }; };
+const zonesClash = (a, b) => overlaps(zoneBody(a), zoneBody(b));
 ipcMain.handle('zone:move', async (_e, idx, dx, dy) => {
   const st = readSettings(), zones = st.zones || [], z = zones[idx];
   if (!z) return { error: 'Riquadro non trovato.' };
@@ -749,12 +772,14 @@ ipcMain.handle('zone:move', async (_e, idx, dx, dy) => {
   while (dr && (z.phys.y + dr * g.cy < pw.y - 4 || z.phys.y + z.phys.h + dr * g.cy > pw.y + pw.height + 4)) dr -= Math.sign(dr);
   if (!dc && !dr) return { zones: zones.map((q) => ({ ...q, rect: toOverlay(q.phys) })) };
   const to = { ...z.phys, x: z.phys.x + dc * g.cx, y: z.phys.y + dr * g.cy };
-  const clash = zones.find((q, j) => j !== idx && overlaps(to, q.phys) && !overlaps(z.phys, q.phys));
+  const clash = zones.find((q, j) => j !== idx && zonesClash(to, q.phys) && !zonesClash(z.phys, q.phys));
   if (clash) return { error: `Lì c'è già il riquadro «${clash.name}»: lascia un po' di spazio.` };
   const icons = raw.items.filter((ic) => onPrimary(ic, pw));
   const centerIn = (ic, r) => { const cx = ic.x + (ic.w || 60) / 2, cy = ic.y + (ic.h || 60) / 2; return cx > r.x && cx < r.x + r.w && cy > r.y && cy < r.y + r.h; };
-  const members = icons.filter((ic) => centerIn(ic, z.phys) && !NEVER.some((re) => re.test(ic.name)));
-  const blocker = icons.find((ic) => !members.includes(ic) && centerIn(ic, to));
+  // si porta dietro TUTTO quello che sta nell'area, anche le icone messe li' a mano che il robot non riordina
+  // mai da solo (WinRoboDust, Riordinati, esclusioni): se le hai messe tu nell'area, seguono l'area
+  const members = icons.filter((ic) => centerIn(ic, zoneBody(z.phys)) && !/^desktop\.ini$/i.test(ic.name));
+  const blocker = icons.find((ic) => !members.includes(ic) && centerIn(ic, zoneBody(to)));
   if (blocker) return { error: `Lì c'è già «${blocker.name}»: scegli un posto libero.` };
   const items = members.map((ic) => ({ i: ic.i, name: ic.name, x: ic.x + dc * g.cx, y: ic.y + dr * g.cy }));
   if (items.length) { await helper.call({ cmd: 'set', items }); await helper.call({ cmd: 'set', items }); }
@@ -802,13 +827,13 @@ ipcMain.handle('desk:drop', async (_e, paths, ox, oy) => {
   const zi = zones.findIndex((z) => p.x > z.phys.x && p.x < z.phys.x + z.phys.w && p.y > z.phys.y && p.y < z.phys.y + z.phys.h);
   const zone = zi >= 0 ? zones[zi] : null;
   const iw = (moving[0] && moving[0].w) || 60, ih = (moving[0] && moving[0].h) || 60;
-  const inZone = (c, r) => { if (!zone) return true; const q = g.xy(c, r), cx = q.x + iw / 2, cy = q.y + ih / 2; return cx > zone.phys.x && cx < zone.phys.x + zone.phys.w && cy > zone.phys.y && cy < zone.phys.y + zone.phys.h; };
+  const inZone = (c, r) => { if (!zone) return true; const b = zoneBody(zone.phys), q = g.xy(c, r), cx = q.x + iw / 2, cy = q.y + ih / 2; return cx > b.x && cx < b.x + b.w && cy > b.y && cy < b.y + b.h; };
   const free = (c, r) => c >= 0 && r >= 0 && c < g.cols && r < g.rows && !used.has(c + ',' + r) && inZone(c, r);
   const room = () => { let n = 0; for (let c = 0; c < g.cols; c++) for (let r = 0; r < g.rows; r++) if (free(c, r)) n++; return n; };
   let grown = 0;
   while (zone && room() < moving.length) {
     const to = { ...zone.phys, h: zone.phys.h + g.cy };
-    if (to.y + to.h > pw.y + pw.height + 4 || zones.some((q, j) => j !== zi && overlaps(to, q.phys))) break;
+    if (to.y + to.h > pw.y + pw.height + 4 || zones.some((q, j) => j !== zi && zonesClash(to, q.phys))) break;
     const before = room(); zone.phys = to; grown++;
     if (room() === before) { zone.phys = { ...to, h: to.h - g.cy }; grown--; break; }   // la riga nuova e' occupata da altre icone
   }
@@ -849,7 +874,7 @@ ipcMain.handle('zone:resize', async (_e, idx, rect) => {
   if (y < pw.y - 4) y = pw.y;
   while (y + h > pw.y + pw.height + 4 && h > g.cy + TITLE) h -= g.cy;
   const to = snapZone(g, { x: Math.round(x), y: Math.round(y), w: Math.round(Math.max(g.cx, w)), h: Math.round(h) });
-  const clash = zones.find((q, j) => j !== idx && overlaps(to, q.phys));
+  const clash = zones.find((q, j) => j !== idx && zonesClash(to, q.phys));
   if (clash) return { error: `Si sovrappone all'area «${clash.label || clash.name}».`, zones: zonesOut(zones) };
   z.phys = to;
   writeSettings({ ...readSettings(), zones });
